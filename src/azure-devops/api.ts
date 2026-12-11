@@ -125,16 +125,20 @@ function isRetryable(method: string, status: number): boolean {
 
 export class AzureDevOpsApi {
   readonly coordinates: AzureDevOpsRepoCoordinates;
+  /** Repository web URL, e.g. https://dev.azure.com/org/proj/_git/repo. */
+  readonly webUrl: string;
   private readonly authorization: string;
   private readonly fetchImpl: typeof fetch;
   protected readonly logger: Logger;
   private readonly retryMinTimeoutMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
-  private webUrl?: string;
-  private webUrlPromise?: Promise<string>;
 
   constructor(options: AzureDevOpsApiOptions) {
     this.coordinates = options.coordinates;
+    const {collectionUrl, project, repo} = options.coordinates;
+    this.webUrl = `${collectionUrl}/${encodeURIComponent(
+      project
+    )}/_git/${encodeURIComponent(repo)}`;
     this.authorization =
       'Basic ' + Buffer.from(`:${options.token}`).toString('base64');
     this.fetchImpl = options.fetch ?? globalThis.fetch;
@@ -263,27 +267,10 @@ export class AzureDevOpsApi {
         status: 1,
       },
     });
-    await this.loadWebUrl();
     return this.pullRequestWebUrl(id);
   }
 
-  /** Fetches (once) the repository web URL needed by pullRequestWebUrl. */
-  async loadWebUrl(): Promise<string> {
-    this.webUrlPromise ??= this.getRepository().then(
-      r => (this.webUrl = r.webUrl),
-      e => {
-        this.webUrlPromise = undefined;
-        throw e;
-      }
-    );
-    return this.webUrlPromise;
-  }
-
-  /** Requires loadWebUrl() (or createComment) to have completed. */
   pullRequestWebUrl(id: number): string {
-    if (!this.webUrl) {
-      throw new Error('repository web URL not loaded; call loadWebUrl() first');
-    }
     return `${this.webUrl}/pullrequest/${id}`;
   }
 

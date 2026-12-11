@@ -489,23 +489,20 @@ describe('AzureDevOpsApi pull requests', () => {
 
   it('createComment returns pullrequest web url', async () => {
     const f = fakeFetch([
-      {
-        method: 'GET',
-        path: /\/_apis\/git\/repositories\/svc$/,
-        body: {
-          id: 'abc',
-          webUrl: 'https://dev.azure.com/acme/Platform/_git/svc',
-          remoteUrl: 'r',
-        },
-      },
       {method: 'POST', path: /\/pullRequests\/5\/threads$/, body: {id: 1}},
     ]);
-    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    const api = new AzureDevOpsApi({
+      coordinates: {...coordinates, project: 'My Proj'},
+      token: 'tok',
+      fetch: f,
+    });
     const url = await api.createComment(5, 'hello');
     expect(url).to.equal(
-      'https://dev.azure.com/acme/Platform/_git/svc/pullrequest/5'
+      'https://dev.azure.com/acme/My%20Proj/_git/svc/pullrequest/5'
     );
-    expect(f.calls.find(c => c.method === 'POST')!.body).to.deep.equal({
+    expect(api.pullRequestWebUrl(5)).to.equal(url);
+    expect(f.calls).to.have.length(1);
+    expect(f.calls[0].body).to.deep.equal({
       comments: [{parentCommentId: 0, content: 'hello', commentType: 1}],
       status: 1,
     });
