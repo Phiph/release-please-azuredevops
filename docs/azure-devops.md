@@ -16,7 +16,6 @@ Artifacts feed. It is not on the public npm registry.
 trigger:
   branches:
     include: [main]
-    exclude: ['release-please--*']
 
 pool:
   vmImage: ubuntu-latest
@@ -30,40 +29,53 @@ steps:
     inputs:
       version: '22.x'
 
-  # Authenticates npx against the internal Azure Artifacts feed (.npmrc in repo).
+  # Authenticates npm against the internal Azure Artifacts feed (.npmrc in repo).
   - task: npmAuthenticate@0
     inputs:
       workingFile: .npmrc
 
+  # Install once, before release-please resets the checkout (see notes).
+  # Global installs ignore the project .npmrc, so pass it as the user config.
   - script: >
-      npx -y @access/release-please github-release
-      --provider azure-devops
-      --repo-url $(Build.Repository.Uri)
-      --local-path $(Build.SourcesDirectory)
-      --token $(System.AccessToken)
-    displayName: Tag merged release PRs
+      npm install -g @access/release-please
+      --userconfig $(Build.SourcesDirectory)/.npmrc
+    displayName: Install release-please
 
   - script: >
-      npx -y @access/release-please release-pr
+      release-please github-release
       --provider azure-devops
       --repo-url $(Build.Repository.Uri)
       --local-path $(Build.SourcesDirectory)
-      --token $(System.AccessToken)
+    displayName: Tag merged release PRs
+    env:
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+  - script: >
+      release-please release-pr
+      --provider azure-devops
+      --repo-url $(Build.Repository.Uri)
+      --local-path $(Build.SourcesDirectory)
     displayName: Open or update release PR
+    env:
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
 ```
 
 Notes:
 
 - `release` is an alias for `github-release`.
-- `--token` falls back to the `SYSTEM_ACCESSTOKEN` env var, so you can map it
-  (`env: {SYSTEM_ACCESSTOKEN: $(System.AccessToken)}`) and leave out the flag.
+- The token comes from the `SYSTEM_ACCESSTOKEN` env var, mapped on each
+  step. Keep it out of argv, where it would show up in process listings and
+  logs. `--token <PAT>` is the alternative for running with a PAT outside
+  pipelines (or use `SYSTEM_ACCESSTOKEN=<PAT>` there too).
 - Run `github-release` before `release-pr`. `release-pr` aborts while a merged
   release PR is still untagged, so the reverse order costs you an extra
   pipeline run after every release.
 - `--local-path` reuses the pipeline checkout. release-please runs
   `git fetch`, `git checkout <branch>` and `git reset --hard origin/<branch>`
   there, so don't run it in a workspace that has uncommitted build output you
-  need.
+  need. This also reverts the tracked `.npmrc` that `npmAuthenticate` wrote
+  credentials into, which is why the quick start installs release-please
+  before either release-please step instead of using `npx` in each one.
 - You still need `release-please-config.json` and
   `.release-please-manifest.json` in the repo. See
   [manifest-releaser.md](manifest-releaser.md).
@@ -80,17 +92,21 @@ Repositories > _repo_ > Security):
 | Create branch               | Create `release-please--*` and `*--release-notes` |
 | Contribute to pull requests | Create and update PRs, labels and comments        |
 | Create tag                  | Push the annotated release tag                    |
-| Force push                  | Re-push the release branch on update (see below)  |
+| Force push (conditional)    | Re-push the release branch on update (see below)  |
 
 **Bypass policies is not required.** release-please never pushes to a
 protected branch. It pushes only its own branches and tags. The release itself
 lands through a normal PR completion.
 
-**Force push.** Updating an open release PR force-pushes
-`release-please--*`. Azure Repos normally gives a branch's creator Force push
-on that branch, so you usually don't need to grant it. Grant it explicitly
-(scoped to `release-please--*` if you can) if updates fail with
-`TF401027 ... ForcePush`.
+**Force push (conditional).** Updating an open release PR force-pushes the
+`release-please--*` branch. Azure Repos grants a branch's creator Force push
+on the branches they create (verify for your org). So you only need to grant
+it when the build identity did **not** create the branch, for example when
+someone pushed it by hand or the pipeline identity changed. If you do grant
+it, scope it to the `release-please--*` branches rather than the whole repo.
+Branch permissions apply per branch (or per branch folder), and
+`release-please--*` isn't a folder, so grant it on each existing release
+branch.
 
 **Which identity?** It depends on the pipeline setting **Limit job
 authorization scope to current project** (Project settings > Pipelines >
@@ -122,7 +138,8 @@ az devops security permission namespace show --id "$NS_ID" --org "$ORG" \
 # Expected bits (verify with the table above):
 #   GenericRead=2  GenericContribute=4  ForcePush=8  CreateBranch=16
 #   CreateTag=32   PullRequestContribute=16384
-ALLOW=$((2 + 4 + 8 + 16 + 32 + 16384))
+# Force push is left out on purpose; see the branch-scoped option below.
+ALLOW=$((2 + 4 + 16 + 32 + 16384))
 
 # SUBJECT: the build identity's descriptor. Find it with
 #   az devops security permission list --id "$NS_ID" --org "$ORG" \
@@ -135,6 +152,17 @@ az devops security permission update \
   --subject "$SUBJECT" \
   --token "repoV2/$PROJECT_ID/$REPO_ID" \
   --allow-bit "$ALLOW"
+
+# Optional, only if needed (see "Force push (conditional)"): grant ForcePush
+# on a single release branch. Verify for your org: branch tokens are
+# repoV2/<projId>/<repoId>/refs/heads/<hex-encoded-branch>, where each path
+# segment of the branch name is hex-encoded (UTF-16LE).
+# BRANCH=release-please--branches--main
+# HEX=$(printf '%s' "$BRANCH" | iconv -t UTF-16LE | xxd -p | tr -d '\n')
+# az devops security permission update \
+#   --org "$ORG" --id "$NS_ID" --subject "$SUBJECT" \
+#   --token "repoV2/$PROJECT_ID/$REPO_ID/refs/heads/$HEX" \
+#   --allow-bit 8
 ```
 
 ## Branch policy guidance
@@ -148,9 +176,12 @@ version.
 - Use **squash merge** on the target branch (Branch policies > Limit merge
   types).
 - Keep the default completion message, `Merged PR <n>: <title>`. release-please
-  strips the `Merged PR <n>: ` prefix and links the entry to the PR. Replacing
-  the first line with the bare PR title also works, but you lose the PR link.
-  Don't hand-edit the first line into something non-conventional.
+  strips the `Merged PR <n>: ` prefix, so the commit still parses as a
+  conventional commit and keeps its PR association (used by, for example,
+  `BEGIN_COMMIT_OVERRIDE` in the PR description). Changelog entries link to
+  the commit, not the PR. Replacing the first line with the bare PR title
+  also parses, but you lose the PR association. Don't hand-edit the first
+  line into something non-conventional.
 - Enforce conventional titles with a PR status check or a build validation
   step. Azure Repos has no built-in title lint.
 - If you apply branch policies by wildcard (for example `*`), exclude
@@ -172,13 +203,14 @@ version.
 ## CI loops
 
 release-please pushes `release-please--*` (and `*--release-notes`) branches
-using the build identity. Unless you exclude them, those pushes can trigger
-the same pipeline:
+using the build identity. A trigger filtered to specific branches (like
+`include: [main]` in the quick start) already ignores them. The exclude only
+matters if your trigger is a wildcard or has no branch filter:
 
 ```yaml
 trigger:
   branches:
-    include: [main]
+    include: ['*']
     exclude: ['release-please--*', '*--release-notes']
 ```
 
@@ -193,7 +225,8 @@ trigger:
 
 | Symptom                                                 | Cause and fix                                                                                                                                                                                                         |
 | ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `403` on `git push` (or `TF401027`)                     | Missing permission, or you granted it to the wrong identity. Check the table above and **Limit job authorization scope**.                                                                                             |
+| `403` on `git push`                                     | Missing permission, or you granted it to the wrong identity. Check the table above and **Limit job authorization scope**.                                                                                             |
+| Push rejected when updating an existing release PR     | Non-fast-forward push refused because the build identity can't force-push that branch (it didn't create it). Grant Force push on the `release-please--*` branch; see [Permissions](#permissions). |
 | `400` on `git push` / fetch                             | Duplicate `Authorization` header: the checkout's persisted header plus release-please's own. Pass `--local-path $(Build.SourcesDirectory)` with `persistCredentials: true`, and release-please won't add a second one. |
 | API calls fail with "unexpected non-API response"       | Bad or expired token. ADO returns a 203 or an HTML sign-in page instead of a 401.                                                                                                                                      |
 | Wrong or huge version bump, or "no previous release"    | Shallow clone without tags. Set `fetchDepth: 0` on the checkout.                                                                                                                                                       |
@@ -222,5 +255,6 @@ service, so check them once against a scratch repo (a PAT works for
 - [ ] **(f)** Pushes by the build identity to `release-please--*` (and the
       release tag) trigger CI, or don't, as your trigger excludes say.
 - [ ] **(g)** A second `release-pr` run, after another commit lands, updates
-      the existing PR. This force-pushes the branch, which confirms the Force
-      push permission.
+      the existing PR. This force-pushes the branch the build identity
+      created, which confirms the creator's Force push grant without an
+      explicit Force push permission.

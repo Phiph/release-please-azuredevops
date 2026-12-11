@@ -260,6 +260,11 @@ describe('Azure DevOps e2e', () => {
       fixture.originDir
     );
     expect(taggedSha).to.equal(mergeSha);
+    const tagMessage = await git(
+      ['tag', '-l', '--format=%(contents)', 'v1.1.0'],
+      fixture.originDir
+    );
+    expect(tagMessage).to.contain('add widget');
 
     const labelCalls = f.calls
       .filter(c => /\/pullRequests\/4\/labels/.test(c.url.pathname))
