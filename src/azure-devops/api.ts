@@ -27,6 +27,8 @@ const STATUS_MAP = {
   MERGED: 'completed',
 } as const;
 const MAX_RETRY_AFTER_MS = 30_000;
+// The PR list endpoint truncates `description` to this many characters.
+const LIST_DESCRIPTION_LIMIT = 400;
 
 export interface AzureDevOpsApiOptions {
   coordinates: AzureDevOpsRepoCoordinates;
@@ -160,7 +162,7 @@ export class AzureDevOpsApi {
     }>('GET', '');
     return {
       id: repo.id,
-      defaultBranch: (repo.defaultBranch ?? '').replace(/^refs\/heads\//, ''),
+      defaultBranch: stripRef(repo.defaultBranch ?? ''),
       webUrl: repo.webUrl,
       remoteUrl: repo.remoteUrl,
     };
@@ -190,7 +192,11 @@ export class AzureDevOpsApi {
         return;
       }
       for (const raw of value) {
-        yield toPullRequest(raw);
+        // Release PR bodies carry the release notes; fetch the full text.
+        const pr = toPullRequest(raw);
+        yield pr.body.length >= LIST_DESCRIPTION_LIMIT
+          ? {...pr, body: (await this.getPullRequest(pr.number)).body}
+          : pr;
         if (++yielded >= maxResults) {
           return;
         }

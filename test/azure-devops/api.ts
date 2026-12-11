@@ -409,6 +409,54 @@ describe('AzureDevOpsApi pull requests', () => {
     expect(f.calls).to.have.length(1);
   });
 
+  const listOnce = (raw: ReturnType<typeof rawPr>) => ({
+    method: 'GET',
+    path: /\/pullrequests$/,
+    body: ({url}: {url: URL}) => ({
+      value: url.searchParams.get('$skip') === '0' ? [raw] : [],
+    }),
+  });
+
+  it('pullRequestIterator re-fetches a description truncated by the list', async () => {
+    const full = 'x'.repeat(1200);
+    const f = fakeFetch([
+      listOnce(rawPr(7, {description: full.slice(0, 400)})),
+      {
+        method: 'GET',
+        path: /\/pullrequests\/7$/,
+        body: rawPr(7, {description: full}),
+      },
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    const out = [];
+    for await (const pr of api.pullRequestIterator('main', 'MERGED')) {
+      out.push(pr);
+    }
+    expect(out).to.have.length(1);
+    expect(out[0].body).to.equal(full);
+    expect(out[0].mergeCommitOid).to.equal('mergesha');
+    const gets = f.calls.filter(c =>
+      c.url.pathname.endsWith('/pullrequests/7')
+    );
+    expect(gets).to.have.length(1);
+    expect(f.calls).to.have.length(3);
+  });
+
+  it('pullRequestIterator does not re-fetch a short description', async () => {
+    const short = 'y'.repeat(50);
+    const f = fakeFetch([listOnce(rawPr(7, {description: short}))]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    const out = [];
+    for await (const pr of api.pullRequestIterator('main', 'MERGED')) {
+      out.push(pr);
+    }
+    expect(out[0].body).to.equal(short);
+    expect(
+      f.calls.filter(c => /\/pullrequests\/\d+$/.test(c.url.pathname))
+    ).to.have.length(0);
+    expect(f.calls).to.have.length(2);
+  });
+
   it('getPullRequest and updatePullRequest map the response', async () => {
     const f = fakeFetch([
       {method: 'GET', path: /\/pullrequests\/9$/, body: rawPr(9)},

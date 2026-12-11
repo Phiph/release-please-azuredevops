@@ -33,6 +33,18 @@ const execFile = util.promisify(child_process.execFile);
 const REPO_URL = 'https://dev.azure.com/acme/Platform/_git/svc';
 const REPO_API = '/acme/Platform/_apis/git/repositories/svc';
 const RELEASE_BRANCH = 'release-please--branches--main--components--widget';
+// The real PR list endpoint truncates descriptions to 400 characters.
+const LIST_DESCRIPTION_LIMIT = 400;
+
+const FEATURES = [
+  'support configurable rendering pipelines for dashboard widgets',
+  'allow widgets to subscribe to live telemetry streams',
+  'add keyboard navigation across the widget grid',
+  'export widget layouts as portable JSON documents',
+  'cache widget queries per tenant to reduce backend load',
+  'surface widget health checks in the status panel',
+];
+const LAST_FEATURE = FEATURES[0];
 
 type Req = {url: URL; body: unknown};
 
@@ -73,7 +85,11 @@ function fakeAzureDevOps(nextId: number) {
         const value = [...prs.values()]
           .filter(pr => pr.status === status && pr.targetRefName === target)
           .sort((a, b) => b.pullRequestId - a.pullRequestId)
-          .slice(skip, skip + top);
+          .slice(skip, skip + top)
+          .map(pr => ({
+            ...pr,
+            description: pr.description.slice(0, LIST_DESCRIPTION_LIMIT),
+          }));
         return {value};
       },
     },
@@ -168,6 +184,11 @@ describe('Azure DevOps e2e', () => {
           message: 'Merged PR 3: feat: add widget',
           files: {'src/widget.ts': 'export const widget = 1;\n'},
         },
+        // Enough entries to push the release PR body past the list limit.
+        ...FEATURES.map((feature, i) => ({
+          message: `Merged PR ${10 + i}: feat: ${feature}`,
+          files: {[`src/feature-${i}.ts`]: `export const f${i} = 1;\n`},
+        })),
       ],
       {tags: {'v1.0.0': 0}}
     );
@@ -218,6 +239,14 @@ describe('Azure DevOps e2e', () => {
     expect(pr.sourceRefName).to.equal(`refs/heads/${RELEASE_BRANCH}`);
     expect(pr.labels.map(l => l.name)).to.eql(['autorelease: pending']);
     expect(pr.description).to.contain('add widget');
+    // The last entry sits past the list limit, so only GET-by-id returns it.
+    expect(pr.description.length).to.be.within(
+      LIST_DESCRIPTION_LIMIT + 1,
+      4000
+    );
+    expect(pr.description.indexOf(LAST_FEATURE)).to.be.greaterThan(
+      LIST_DESCRIPTION_LIMIT
+    );
     expect(pr.description).to.contain(
       `${REPO_URL}/branchCompare?baseVersion=GTv1.0.0&targetVersion=GTv1.1.0`
     );
@@ -265,6 +294,8 @@ describe('Azure DevOps e2e', () => {
       fixture.originDir
     );
     expect(tagMessage).to.contain('add widget');
+    expect(tagMessage).to.contain(LAST_FEATURE);
+    expect(tagMessage).to.match(/^### Features$/m);
 
     const labelCalls = f.calls
       .filter(c => /\/pullRequests\/4\/labels/.test(c.url.pathname))
@@ -278,5 +309,6 @@ describe('Azure DevOps e2e', () => {
       'POST autorelease: tagged',
     ]);
     expect(pr.labels.map(l => l.name)).to.eql(['autorelease: tagged']);
+
   });
 });
