@@ -5,8 +5,9 @@ collection URLs) with `--provider azure-devops`. Repository reads and writes go
 through a local git clone. Pull requests, labels and comments go through the
 Azure DevOps REST API.
 
-This fork is published as `@access/release-please` to our internal Azure
-Artifacts feed. It is not on the public npm registry.
+This fork is published to the public npm registry as
+[`@phiph/release-please-ado`](https://www.npmjs.com/package/@phiph/release-please-ado).
+It installs the same `release-please` command as upstream.
 
 ## Quick start
 
@@ -30,16 +31,8 @@ steps:
     inputs:
       version: '22.x'
 
-  # Authenticates npm against the internal Azure Artifacts feed (.npmrc in repo).
-  - task: npmAuthenticate@0
-    inputs:
-      workingFile: .npmrc
-
-  # Install once, before release-please resets the checkout (see notes).
-  # Global installs ignore the project .npmrc, so pass it as the user config.
-  - script: >
-      npm install -g @access/release-please
-      --userconfig $(Build.SourcesDirectory)/.npmrc
+  # Install once, up front (see notes). Pin the version you've tested.
+  - script: npm install -g @phiph/release-please-ado@17.12.0-ado.1
     displayName: Install release-please
 
   - script: >
@@ -74,28 +67,32 @@ Notes:
 - `--local-path` reuses the pipeline checkout. release-please runs
   `git fetch`, `git checkout <branch>` and `git reset --hard origin/<branch>`
   there, so don't run it in a workspace that has uncommitted build output you
-  need. This also reverts the tracked `.npmrc` that `npmAuthenticate` wrote
-  credentials into, which is why the quick start installs release-please
-  before either release-please step instead of using `npx` in each one.
+  need. If your org proxies npm through an Azure Artifacts feed with
+  `npmAuthenticate`, install release-please before either release-please step:
+  the reset reverts the tracked `.npmrc` the task wrote credentials into.
 - You still need `release-please-config.json` and
   `.release-please-manifest.json` in the repo. See
   [manifest-releaser.md](manifest-releaser.md).
 
 ## Publishing the fork
 
-[`azure-pipelines.publish.yml`](../azure-pipelines.publish.yml) publishes
-`@access/release-please` when a `v*` tag is pushed. That includes the tags
-release-please creates for this repo, so the fork releases itself. The pipeline
-runs `npm ci`, `npm run compile` and `npm test`, writes an `.npmrc` pointing at
-the feed, runs `npmAuthenticate@0`, then `npm publish`.
+Public npm, from a clean checkout of the release commit:
 
-- Set the pipeline variable `ARTIFACTS_FEED_URL` to the feed's npm registry
-  URL (`https://pkgs.dev.azure.com/<org>/<project>/_packaging/<feed>/npm/registry/`).
-- Give the build identity the Feed Publisher (Contributor) role on the feed.
-- Consumers use the same feed, as in the quick start above. Their repo's
-  `.npmrc` needs the same `registry=` and `always-auth=true` lines.
-- `@access` is a placeholder scope. Change `name` in `package.json` if the org
-  picks a different one.
+```sh
+npm ci && npm test
+npm publish   # publishConfig sets --access public and the npmjs registry
+```
+
+Azure Artifacts feed versions can never be reused, and the same is effectively
+true on npm (unpublish is limited after 72 hours), so bump the `-ado.N`
+prerelease suffix for every publish.
+
+[`azure-pipelines.publish.yml`](../azure-pipelines.publish.yml) is an
+alternative that publishes to an internal Azure Artifacts feed when a `v*` tag
+is pushed. Set the pipeline variable `ARTIFACTS_FEED_URL` to the feed's npm
+registry URL and give the build identity the Feed Publisher (Contributor) role
+on the feed. Remove `publishConfig` from `package.json` first, or it will
+override the feed registry.
 
 ## Permissions
 

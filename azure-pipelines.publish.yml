@@ -1,4 +1,4 @@
-# Publishes this fork (@access/release-please) to an Azure Artifacts npm feed.
+# Publishes this fork (@phiph/release-please-ado) to an Azure Artifacts npm feed.
 #
 # Required pipeline variable (Pipelines > Edit > Variables):
 #   ARTIFACTS_FEED_URL  npm registry URL of the feed, ending in a slash, e.g.
