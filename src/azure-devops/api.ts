@@ -26,6 +26,8 @@ export interface AzureDevOpsApiOptions {
   logger?: Logger;
   /** Minimum backoff between retries; mainly lowered in tests. */
   retryMinTimeoutMs?: number;
+  /** Delay function; injectable for tests. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface AzureDevOpsRepoInfo {
@@ -39,8 +41,17 @@ export interface AzureDevOpsRepoInfo {
 export class AzureDevOpsApiError extends Error {
   readonly status: number;
   readonly body: unknown;
-  constructor(method: string, path: string, status: number, body: unknown) {
-    super(`Azure DevOps API ${method} ${path} failed with status ${status}`);
+  constructor(
+    method: string,
+    path: string,
+    status: number,
+    body: unknown,
+    detail?: string
+  ) {
+    super(
+      `Azure DevOps API ${method} ${path} failed with status ${status}` +
+        (detail ? `: ${detail}` : '')
+    );
     this.name = 'AzureDevOpsApiError';
     this.status = status;
     this.body = body;
@@ -56,7 +67,22 @@ class RetryableError extends Error {
   }
 }
 
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const defaultSleep = (ms: number) =>
+  new Promise<void>(resolve => setTimeout(resolve, ms));
+
+const MAX_RETRIES = 3;
+// Safe to repeat even if the first attempt reached the server.
+const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'PUT', 'DELETE']);
+
+function isRetryable(method: string, status: number): boolean {
+  if (status === 429 || status === 503) {
+    return true;
+  }
+  return (
+    (status === 500 || status === 502 || status === 504) &&
+    IDEMPOTENT_METHODS.has(method.toUpperCase())
+  );
+}
 
 export class AzureDevOpsApi {
   readonly coordinates: AzureDevOpsRepoCoordinates;
@@ -64,6 +90,7 @@ export class AzureDevOpsApi {
   private readonly fetchImpl: typeof fetch;
   protected readonly logger: Logger;
   private readonly retryMinTimeoutMs: number;
+  private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(options: AzureDevOpsApiOptions) {
     this.coordinates = options.coordinates;
@@ -72,6 +99,7 @@ export class AzureDevOpsApi {
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     this.logger = options.logger ?? defaultLogger;
     this.retryMinTimeoutMs = options.retryMinTimeoutMs ?? 500;
+    this.sleep = options.sleep ?? defaultSleep;
   }
 
   async getRepository(): Promise<AzureDevOpsRepoInfo> {
@@ -125,12 +153,33 @@ export class AzureDevOpsApi {
       });
       const text = await response.text();
       let parsed: unknown = text;
+      let jsonOk = true;
       try {
         parsed = text ? JSON.parse(text) : undefined;
       } catch {
-        // leave as text
+        jsonOk = false;
       }
       if (response.ok) {
+        // ADO answers a bad/expired PAT with 203 or an HTML sign-in page.
+        const contentType = response.headers.get('content-type') ?? '';
+        if (response.status === 203 || /text\/html/i.test(contentType)) {
+          throw new AzureDevOpsApiError(
+            method,
+            path,
+            response.status,
+            undefined,
+            'unexpected non-API response (check the access token)'
+          );
+        }
+        if (!jsonOk) {
+          throw new AzureDevOpsApiError(
+            method,
+            path,
+            response.status,
+            undefined,
+            'response body is not valid JSON'
+          );
+        }
         return parsed as T;
       }
       const error = new AzureDevOpsApiError(
@@ -139,7 +188,7 @@ export class AzureDevOpsApi {
         response.status,
         parsed
       );
-      if (response.status === 429 || response.status >= 500) {
+      if (isRetryable(method, response.status)) {
         const header = Number(response.headers.get('retry-after'));
         throw new RetryableError(
           error,
@@ -151,6 +200,9 @@ export class AzureDevOpsApi {
       throw error;
     };
 
+    // async-retry counts attempts; we compute the single delay ourselves
+    // (Retry-After when present, else exponential backoff).
+    let failures = 0;
     try {
       return await retry(
         async bail => {
@@ -158,16 +210,25 @@ export class AzureDevOpsApi {
             return await attempt();
           } catch (e) {
             if (e instanceof RetryableError) {
-              if (e.retryAfterMs) {
-                await sleep(e.retryAfterMs);
+              if (failures < MAX_RETRIES) {
+                await this.sleep(
+                  e.retryAfterMs ?? this.retryMinTimeoutMs * 2 ** failures
+                );
               }
+              failures++;
               throw e;
             }
             bail(e as Error);
             return undefined as unknown as T;
           }
         },
-        {retries: 3, minTimeout: this.retryMinTimeoutMs, factor: 2}
+        {
+          retries: MAX_RETRIES,
+          minTimeout: 0,
+          maxTimeout: 0,
+          factor: 1,
+          randomize: false,
+        }
       );
     } catch (e) {
       if (e instanceof RetryableError) {

@@ -56,11 +56,19 @@ export function parseAzureDevOpsRepoUrl(
       .split('/')[0]
       .replace(/\.git$/, '')
   );
-  if (before.length === 0 || !repo) {
+  // org/_git/repo (no project segment): the project is named after the repo.
+  const implicitProject =
+    (parsed.hostname === 'dev.azure.com' && before.length === 1) ||
+    (parsed.hostname.endsWith('.visualstudio.com') && before.length === 0);
+  if (!repo || (before.length === 0 && !implicitProject)) {
     return fail('Azure DevOps repository URL is missing project or repo');
   }
-  const project = decodeURIComponent(before[before.length - 1]);
-  const collectionPath = before.slice(0, -1).join('/');
+  const project = implicitProject
+    ? repo
+    : decodeURIComponent(before[before.length - 1]);
+  const collectionPath = (implicitProject ? before : before.slice(0, -1)).join(
+    '/'
+  );
   const collectionUrl = `${parsed.protocol}//${parsed.host}${
     collectionPath ? `/${collectionPath}` : ''
   }`;

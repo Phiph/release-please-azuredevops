@@ -75,10 +75,14 @@ export function fakeFetch(routes: FakeRoute[]): FakeFetch {
             body,
           })
         : route.body;
+    const status = route.status ?? 200;
+    if (status === 204 || status === 205 || status === 304) {
+      return new Response(null, {status});
+    }
     return new Response(
       payload === undefined ? null : JSON.stringify(payload),
       {
-        status: route.status ?? 200,
+        status,
         headers: {'Content-Type': 'application/json'},
       }
     );

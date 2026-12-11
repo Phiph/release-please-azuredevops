@@ -43,6 +43,30 @@ describe('parseAzureDevOpsRepoUrl', () => {
       'My Proj',
       'svc',
     ],
+    [
+      'https://dev.azure.com/acme/_git/svc',
+      'https://dev.azure.com/acme',
+      'svc',
+      'svc',
+    ],
+    [
+      'https://dev.azure.com/acme/Platform/_git/svc/',
+      'https://dev.azure.com/acme',
+      'Platform',
+      'svc',
+    ],
+    [
+      'https://dev.azure.com/acme/Platform/_git/svc.git',
+      'https://dev.azure.com/acme',
+      'Platform',
+      'svc',
+    ],
+    [
+      'https://dev.azure.com/acme/Platform/_git/svc?version=GBmain',
+      'https://dev.azure.com/acme',
+      'Platform',
+      'svc',
+    ],
   ];
   for (const [input, collectionUrl, project, repo] of cases) {
     it(`parses ${input}`, () => {
