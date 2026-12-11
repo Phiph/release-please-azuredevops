@@ -340,7 +340,7 @@ describe('LocalAzureDevOps.create', () => {
   });
 
   it('gitAuthEnv builds an extraheader via env config', () => {
-    const env = gitAuthEnv('tok');
+    const env = gitAuthEnv('tok', {});
     expect(env).to.eql({
       GIT_CONFIG_COUNT: '1',
       GIT_CONFIG_KEY_0: 'http.extraheader',
@@ -348,6 +348,40 @@ describe('LocalAzureDevOps.create', () => {
         'base64'
       )}`,
     });
+  });
+
+  it('gitAuthEnv appends after existing GIT_CONFIG entries', () => {
+    const env = gitAuthEnv('tok', {GIT_CONFIG_COUNT: '2'});
+    expect(env.GIT_CONFIG_COUNT).to.equal('3');
+    expect(env.GIT_CONFIG_KEY_2).to.equal('http.extraheader');
+    expect(env.GIT_CONFIG_VALUE_2).to.match(/^AUTHORIZATION: basic /);
+    expect(env.GIT_CONFIG_KEY_0).to.be.undefined;
+    expect(
+      gitAuthEnv('tok', {GIT_CONFIG_COUNT: 'x'}).GIT_CONFIG_COUNT
+    ).to.equal('1');
+  });
+
+  it('create throws for an empty repository without defaultBranch', async () => {
+    const clone = sinon.stub(LocalGitRepository, 'clone');
+    let err: unknown;
+    try {
+      await LocalAzureDevOps.create({
+        repoUrl,
+        token: 'tok',
+        fetch: fakeFetch([
+          {
+            method: 'GET',
+            path: /\/_apis\/git\/repositories\/svc$/,
+            body: {id: 'abc', webUrl: repoUrl, remoteUrl: repoUrl},
+          },
+        ]),
+      });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).to.be.instanceOf(ConfigurationError);
+    expect((err as Error).message).to.contain('no default branch');
+    expect(clone.called).to.be.false;
   });
 
   it('create clones and uses ADO default branch', async () => {
@@ -369,22 +403,40 @@ describe('LocalAzureDevOps.create', () => {
   });
 
   it('injects auth env when cloning to temp dir', async () => {
+    const token = 's3cr3t-pat-xyz';
     const clone = sinon
       .stub(LocalGitRepository, 'clone')
       .resolves(new LocalGitRepository('/nowhere'));
+    const lines: string[] = [];
+    const sink = (...a: unknown[]) => void lines.push(a.join(' '));
+    const logger = {
+      error: sink,
+      warn: sink,
+      info: sink,
+      debug: sink,
+      trace: sink,
+    };
     await LocalAzureDevOps.create({
       repoUrl,
-      token: 'tok',
+      token,
       defaultBranch: 'main',
+      cloneDepth: 5,
+      logger,
       fetch: fakeFetch([repoRoute('refs/heads/develop')]),
     });
     const opts = clone.firstCall.args[0];
     expect(opts.env?.GIT_CONFIG_VALUE_0).to.match(/^AUTHORIZATION: basic /);
     expect(opts.defaultBranch).to.equal('main');
+    expect(opts.cloneDepth).to.equal(5);
+    expect(opts.logger).to.equal(logger);
     expect(opts.url).to.equal(
       'https://acme@dev.azure.com/acme/Platform/_git/svc'
     );
-    expect(JSON.stringify(opts)).to.not.contain('tok"');
+    expect(opts.url).to.not.contain(token);
+    for (const v of Object.values(opts.env ?? {})) {
+      expect(v).to.not.contain(token);
+    }
+    expect(lines.join('\n')).to.not.contain(token);
   });
 
   it('does not inject auth for existing checkout', async () => {

@@ -57,12 +57,18 @@ export interface LocalAzureDevOpsCreateOptions {
  * Git env vars carrying an Authorization extraheader. Passed via env (not
  * argv) so the token never shows up in process listings or logs.
  */
-export function gitAuthEnv(token: string): NodeJS.ProcessEnv {
+export function gitAuthEnv(
+  token: string,
+  baseEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
   const basic = Buffer.from(`:${token}`).toString('base64');
+  // Append after any config entries the environment already defines.
+  const parsed = parseInt(baseEnv.GIT_CONFIG_COUNT ?? '0', 10);
+  const n = Number.isNaN(parsed) || parsed < 0 ? 0 : parsed;
   return {
-    GIT_CONFIG_COUNT: '1',
-    GIT_CONFIG_KEY_0: 'http.extraheader',
-    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+    GIT_CONFIG_COUNT: String(n + 1),
+    [`GIT_CONFIG_KEY_${n}`]: 'http.extraheader',
+    [`GIT_CONFIG_VALUE_${n}`]: `AUTHORIZATION: basic ${basic}`,
   };
 }
 
@@ -106,6 +112,13 @@ export class LocalAzureDevOps implements Scm {
     });
     const info = await api.getRepository();
     const defaultBranch = options.defaultBranch ?? info.defaultBranch;
+    if (!defaultBranch) {
+      throw new ConfigurationError(
+        'repository has no default branch (empty repository?); pass defaultBranch explicitly',
+        'core',
+        `${coordinates.project}/${coordinates.repo}`
+      );
+    }
     // An existing checkout (e.g. pipeline persistCredentials) already carries
     // an Authorization extraheader; a second one makes ADO answer 400.
     const git = await LocalGitRepository.clone({
