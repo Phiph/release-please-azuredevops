@@ -14,7 +14,11 @@
 
 import {afterEach, beforeEach, describe, it} from 'mocha';
 import {expect} from 'chai';
-import {LocalAzureDevOps} from '../../src/azure-devops/local-azure-devops';
+import * as sinon from 'sinon';
+import {
+  LocalAzureDevOps,
+  gitAuthEnv,
+} from '../../src/azure-devops/local-azure-devops';
 import {AzureDevOpsApi} from '../../src/azure-devops/api';
 import {LocalGitRepository} from '../../src/local-git-repository';
 import {ConfigurationError} from '../../src/errors';
@@ -313,5 +317,89 @@ describe('LocalAzureDevOps', () => {
     expect((err as Error).message).to.contain(
       'changelog-type "github" is not supported on Azure DevOps'
     );
+  });
+});
+
+describe('LocalAzureDevOps.create', () => {
+  const repoUrl = 'https://dev.azure.com/acme/Platform/_git/svc';
+  const repoRoute = (defaultBranch: string): FakeRoute => ({
+    method: 'GET',
+    path: /\/_apis\/git\/repositories\/svc$/,
+    body: {
+      id: 'abc',
+      defaultBranch,
+      webUrl: repoUrl,
+      remoteUrl: 'https://acme@dev.azure.com/acme/Platform/_git/svc',
+    },
+  });
+  let fixture: GitFixture | undefined;
+  afterEach(async () => {
+    sinon.restore();
+    await fixture?.cleanup();
+    fixture = undefined;
+  });
+
+  it('gitAuthEnv builds an extraheader via env config', () => {
+    const env = gitAuthEnv('tok');
+    expect(env).to.eql({
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'http.extraheader',
+      GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(':tok').toString(
+        'base64'
+      )}`,
+    });
+  });
+
+  it('create clones and uses ADO default branch', async () => {
+    fixture = await createGitFixture(
+      [{message: 'chore: init', files: {'a.txt': 'a'}}],
+      {defaultBranch: 'develop'}
+    );
+    const scm = await LocalAzureDevOps.create({
+      repoUrl,
+      token: 'tok',
+      fetch: fakeFetch([repoRoute('refs/heads/develop')]),
+      cloneUrlOverride: `file://${fixture.originDir}`,
+    });
+    expect(scm.repository.defaultBranch).to.equal('develop');
+    expect(scm.repository.owner).to.equal('Platform');
+    expect(scm.repository.repo).to.equal('svc');
+    const file = await scm.getFileContents('a.txt');
+    expect(file.parsedContent).to.equal('a');
+  });
+
+  it('injects auth env when cloning to temp dir', async () => {
+    const clone = sinon
+      .stub(LocalGitRepository, 'clone')
+      .resolves(new LocalGitRepository('/nowhere'));
+    await LocalAzureDevOps.create({
+      repoUrl,
+      token: 'tok',
+      defaultBranch: 'main',
+      fetch: fakeFetch([repoRoute('refs/heads/develop')]),
+    });
+    const opts = clone.firstCall.args[0];
+    expect(opts.env?.GIT_CONFIG_VALUE_0).to.match(/^AUTHORIZATION: basic /);
+    expect(opts.defaultBranch).to.equal('main');
+    expect(opts.url).to.equal(
+      'https://acme@dev.azure.com/acme/Platform/_git/svc'
+    );
+    expect(JSON.stringify(opts)).to.not.contain('tok"');
+  });
+
+  it('does not inject auth for existing checkout', async () => {
+    const clone = sinon
+      .stub(LocalGitRepository, 'clone')
+      .resolves(new LocalGitRepository('/nowhere'));
+    await LocalAzureDevOps.create({
+      repoUrl,
+      token: 'tok',
+      localRepoPath: '/some/checkout',
+      fetch: fakeFetch([repoRoute('refs/heads/develop')]),
+    });
+    const opts = clone.firstCall.args[0];
+    expect(opts.env).to.be.undefined;
+    expect(opts.localRepoPath).to.equal('/some/checkout');
+    expect(opts.defaultBranch).to.equal('develop');
   });
 });

@@ -35,8 +35,36 @@ import {GitHubFileContents} from '@google-automations/git-file-utils';
 import {Logger, logger as defaultLogger} from '../util/logger';
 import {LocalGitRepository} from '../local-git-repository';
 import {AzureDevOpsApi} from './api';
-import {AzureDevOpsRepoCoordinates} from './repository-url';
+import {
+  AzureDevOpsRepoCoordinates,
+  parseAzureDevOpsRepoUrl,
+} from './repository-url';
 import {parseAzureDevOpsMergeSubject} from './merge-subject';
+
+export interface LocalAzureDevOpsCreateOptions {
+  repoUrl: string;
+  token: string;
+  defaultBranch?: string;
+  localRepoPath?: string;
+  cloneDepth?: number;
+  fetch?: typeof fetch;
+  logger?: Logger;
+  /** Tests only: clone from this (file://) origin instead of the ADO remote. */
+  cloneUrlOverride?: string;
+}
+
+/**
+ * Git env vars carrying an Authorization extraheader. Passed via env (not
+ * argv) so the token never shows up in process listings or logs.
+ */
+export function gitAuthEnv(token: string): NodeJS.ProcessEnv {
+  const basic = Buffer.from(`:${token}`).toString('base64');
+  return {
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'http.extraheader',
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+  };
+}
 
 /**
  * Scm implementation for Azure DevOps: reads run against a local git clone,
@@ -63,6 +91,37 @@ export class LocalAzureDevOps implements Scm {
     this.webUrl = api.webUrl;
     this.coordinates = api.coordinates;
     this.logger = options?.logger ?? defaultLogger;
+  }
+
+  static async create(
+    options: LocalAzureDevOpsCreateOptions
+  ): Promise<LocalAzureDevOps> {
+    const logger = options.logger ?? defaultLogger;
+    const coordinates = parseAzureDevOpsRepoUrl(options.repoUrl);
+    const api = new AzureDevOpsApi({
+      coordinates,
+      token: options.token,
+      fetch: options.fetch,
+      logger,
+    });
+    const info = await api.getRepository();
+    const defaultBranch = options.defaultBranch ?? info.defaultBranch;
+    // An existing checkout (e.g. pipeline persistCredentials) already carries
+    // an Authorization extraheader; a second one makes ADO answer 400.
+    const git = await LocalGitRepository.clone({
+      url: options.cloneUrlOverride ?? info.remoteUrl,
+      defaultBranch,
+      localRepoPath: options.localRepoPath,
+      cloneDepth: options.cloneDepth,
+      env: options.localRepoPath ? undefined : gitAuthEnv(options.token),
+      logger,
+    });
+    return new LocalAzureDevOps(
+      {owner: coordinates.project, repo: coordinates.repo, defaultBranch},
+      api,
+      git,
+      {logger}
+    );
   }
 
   async getFileContents(path: string): Promise<GitHubFileContents> {
