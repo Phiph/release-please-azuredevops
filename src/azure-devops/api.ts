@@ -63,6 +63,7 @@ const stripRef = (ref: string) =>
   ref.startsWith(REF_PREFIX) ? ref.slice(REF_PREFIX.length) : ref;
 
 function toPullRequest(raw: RawPullRequest): PullRequest {
+  const completed = raw.status === 'completed';
   return {
     number: raw.pullRequestId,
     headBranchName: stripRef(raw.sourceRefName),
@@ -70,9 +71,12 @@ function toPullRequest(raw: RawPullRequest): PullRequest {
     title: raw.title,
     body: raw.description ?? '',
     labels: (raw.labels ?? []).map(l => l.name),
-    mergeCommitOid:
-      raw.status === 'completed' ? raw.lastMergeCommit?.commitId : undefined,
-    sha: raw.lastMergeSourceCommit?.commitId,
+    mergeCommitOid: completed ? raw.lastMergeCommit?.commitId : undefined,
+    // Strategies tag `sha` on release; like GitHub, a merged PR's sha is
+    // the merge commit on the target branch, not the source branch head.
+    sha: completed
+      ? raw.lastMergeCommit?.commitId
+      : raw.lastMergeSourceCommit?.commitId,
     files: [],
   };
 }

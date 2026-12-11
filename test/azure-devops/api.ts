@@ -329,7 +329,7 @@ describe('AzureDevOpsApi pull requests', () => {
         body: 'body',
         labels: ['autorelease: pending'],
         mergeCommitOid: 'mergesha',
-        sha: 'srcsha',
+        sha: 'mergesha',
         files: [],
       },
     ]);
@@ -359,6 +359,7 @@ describe('AzureDevOpsApi pull requests', () => {
       out.push(pr);
     }
     expect(out[0].mergeCommitOid).to.be.undefined;
+    expect(out[0].sha).to.equal('srcsha');
     expect(out[0].body).to.equal('');
     expect(f.calls[0].url.searchParams.get('searchCriteria.status')).to.equal(
       'active'
