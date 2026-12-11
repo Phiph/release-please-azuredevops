@@ -56,6 +56,10 @@ steps:
 
 Notes:
 
+- Don't use `npx release-please`. npx resolves the bin name to upstream
+  `release-please` from the registry, which has no `--provider` flag and fails
+  with "Unknown argument: provider". Install `@phiph/release-please-ado`
+  globally (as above) or run `npx -p @phiph/release-please-ado release-please`.
 - `release` is an alias for `github-release`.
 - The token comes from the `SYSTEM_ACCESSTOKEN` env var, mapped on each
   step. Keep it out of argv, where it would show up in process listings and
