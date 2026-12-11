@@ -81,7 +81,7 @@ export class FilePullRequestOverflowHandler
    */
   async handleOverflow(
     pullRequest: ReleasePullRequest,
-    maxSize: number = MAX_ISSUE_BODY_SIZE
+    maxSize: number = this.github.maxPullRequestBodySize ?? MAX_ISSUE_BODY_SIZE
   ): Promise<string> {
     const notes = pullRequest.body.toString();
     if (notes.length > maxSize) {
@@ -113,10 +113,18 @@ export class FilePullRequestOverflowHandler
       );
       const url = new URL(match.groups.url);
       const pathMatch = url.pathname.match(FILE_PATH_REGEX);
-      if (pathMatch?.groups?.branchName) {
+      // Azure DevOps style: ?path=/release-notes.md&version=GB<branch>
+      const version = url.searchParams.get('version');
+      const branchName =
+        pathMatch?.groups?.branchName ??
+        (url.searchParams.get('path') === `/${RELEASE_NOTES_FILENAME}` &&
+        version?.startsWith('GB')
+          ? version.substring(2)
+          : undefined);
+      if (branchName) {
         const fileContents = await this.github.getFileContentsOnBranch(
           RELEASE_NOTES_FILENAME,
-          pathMatch.groups.branchName
+          branchName
         );
         return PullRequestBody.parse(fileContents.parsedContent);
       }

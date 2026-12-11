@@ -27,6 +27,10 @@ import {
 import {PullRequestBody} from '../../src/util/pull-request-body';
 import {PullRequestTitle} from '../../src/util/pull-request-title';
 import {buildGitHubFileRaw} from '../helpers';
+import {Scm} from '../../src/scm';
+
+const OVERFLOW_MESSAGE =
+  'This release is too large to preview in the pull request body. View the full release notes here:';
 
 nock.disableNetConnect();
 const sandbox = sinon.createSandbox();
@@ -74,6 +78,26 @@ describe('FilePullRequestOverflowHandler', () => {
       snapshot(newContents);
       sinon.assert.calledOnce(createFileStub);
     });
+    it('uses scm maxPullRequestBodySize', async () => {
+      const scm = {
+        maxPullRequestBodySize: 4000,
+        repository: {owner: 'o', repo: 'r', defaultBranch: 'main'},
+        createFileOnNewBranch: sandbox
+          .stub()
+          .resolves('https://dev.azure.com/o/p/_git/r?path=/release-notes.md'),
+      } as unknown as Scm;
+      const handler = new FilePullRequestOverflowHandler(scm);
+      const newContents = await handler.handleOverflow({
+        title: PullRequestTitle.ofTargetBranch('main'),
+        body: new PullRequestBody([{notes: 'a'.repeat(4001)}]),
+        labels: [],
+        updates: [],
+        draft: false,
+        headRefName: 'my-head-branch',
+      });
+      sinon.assert.calledOnce(scm.createFileOnNewBranch as sinon.SinonStub);
+      expect(newContents).to.match(/^This release is too large/);
+    });
     it('ignores small pull request body contents', async () => {
       const newContents = await overflowHandler.handleOverflow({
         title: PullRequestTitle.ofTargetBranch('main'),
@@ -111,6 +135,25 @@ describe('FilePullRequestOverflowHandler', () => {
       });
       expect(pullRequestBody).to.not.be.undefined;
       snapshot(pullRequestBody!.toString());
+    });
+    it('parses ADO-style url', async () => {
+      const getStub = sandbox
+        .stub(github, 'getFileContentsOnBranch')
+        .resolves(buildGitHubFileRaw('notes'));
+      await overflowHandler.parseOverflow({
+        title: 'chore: release main',
+        body: `${OVERFLOW_MESSAGE} https://dev.azure.com/o/p/_git/r?path=/release-notes.md&version=GBrelease-please--branches--main--release-notes`,
+        headBranchName: 'release-please--branches--main',
+        baseBranchName: 'main',
+        number: 123,
+        labels: [],
+        files: [],
+      });
+      sinon.assert.calledOnceWithExactly(
+        getStub,
+        'release-notes.md',
+        'release-please--branches--main--release-notes'
+      );
     });
     it('ignores small pull request body contents', async () => {
       const body = readFileSync(
