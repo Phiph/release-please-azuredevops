@@ -1,0 +1,226 @@
+# Azure DevOps
+
+release-please can run against Azure Repos (Azure DevOps Services, and Server
+collection URLs) with `--provider azure-devops`. Repository reads and writes go
+through a local git clone. Pull requests, labels and comments go through the
+Azure DevOps REST API.
+
+This fork is published as `@access/release-please` to our internal Azure
+Artifacts feed. It is not on the public npm registry.
+
+## Quick start
+
+`azure-pipelines.yml` on the default branch:
+
+```yaml
+trigger:
+  branches:
+    include: [main]
+    exclude: ['release-please--*']
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+    persistCredentials: true # reuse the job's auth header for git push
+    fetchDepth: 0 # full history and tags
+
+  - task: UseNode@1
+    inputs:
+      version: '22.x'
+
+  # Authenticates npx against the internal Azure Artifacts feed (.npmrc in repo).
+  - task: npmAuthenticate@0
+    inputs:
+      workingFile: .npmrc
+
+  - script: >
+      npx -y @access/release-please github-release
+      --provider azure-devops
+      --repo-url $(Build.Repository.Uri)
+      --local-path $(Build.SourcesDirectory)
+      --token $(System.AccessToken)
+    displayName: Tag merged release PRs
+
+  - script: >
+      npx -y @access/release-please release-pr
+      --provider azure-devops
+      --repo-url $(Build.Repository.Uri)
+      --local-path $(Build.SourcesDirectory)
+      --token $(System.AccessToken)
+    displayName: Open or update release PR
+```
+
+Notes:
+
+- `release` is an alias for `github-release`.
+- `--token` falls back to the `SYSTEM_ACCESSTOKEN` env var, so you can map it
+  (`env: {SYSTEM_ACCESSTOKEN: $(System.AccessToken)}`) and leave out the flag.
+- Run `github-release` before `release-pr`. `release-pr` aborts while a merged
+  release PR is still untagged, so the reverse order costs you an extra
+  pipeline run after every release.
+- `--local-path` reuses the pipeline checkout. release-please runs
+  `git fetch`, `git checkout <branch>` and `git reset --hard origin/<branch>`
+  there, so don't run it in a workspace that has uncommitted build output you
+  need.
+- You still need `release-please-config.json` and
+  `.release-please-manifest.json` in the repo. See
+  [manifest-releaser.md](manifest-releaser.md).
+
+## Permissions
+
+Grant these to the build identity on the repository (Project settings >
+Repositories > _repo_ > Security):
+
+| Permission                  | Why                                               |
+| --------------------------- | ------------------------------------------------- |
+| Read                        | Clone, fetch, read config and history             |
+| Contribute                  | Push commits to the release branch                |
+| Create branch               | Create `release-please--*` and `*--release-notes` |
+| Contribute to pull requests | Create and update PRs, labels and comments        |
+| Create tag                  | Push the annotated release tag                    |
+| Force push                  | Re-push the release branch on update (see below)  |
+
+**Bypass policies is not required.** release-please never pushes to a
+protected branch. It pushes only its own branches and tags. The release itself
+lands through a normal PR completion.
+
+**Force push.** Updating an open release PR force-pushes
+`release-please--*`. Azure Repos normally gives a branch's creator Force push
+on that branch, so you usually don't need to grant it. Grant it explicitly
+(scoped to `release-please--*` if you can) if updates fail with
+`TF401027 ... ForcePush`.
+
+**Which identity?** It depends on the pipeline setting **Limit job
+authorization scope to current project** (Project settings > Pipelines >
+Settings, and the org-level equivalent):
+
+- On (the default for new orgs): `<Project> Build Service (<Org>)`
+- Off: `Project Collection Build Service (<Org>)`
+
+Grant the permissions to whichever identity your pipelines actually run as.
+Granting them to the wrong one is the most common cause of a 403 on push.
+
+### Automating the grant
+
+> **Verify for your org.** The namespace ID and bit values below are the
+> documented values for the Git Repositories security namespace, but confirm
+> them with the `namespace show` command before you rely on them.
+
+```bash
+ORG=https://dev.azure.com/<org>
+PROJECT_ID=<project-guid>   # az devops project show -p <Project> --query id -o tsv
+REPO_ID=<repo-guid>         # az repos show -r <repo> -p <Project> --query id -o tsv
+
+# Look up the Git Repositories namespace and its permission bits.
+NS_ID=$(az devops security permission namespace list --org "$ORG" \
+  --query "[?name=='Git Repositories'].namespaceId | [0]" -o tsv)
+az devops security permission namespace show --id "$NS_ID" --org "$ORG" \
+  --query "[0].actions[].{name:name, bit:bit}" -o table
+
+# Expected bits (verify with the table above):
+#   GenericRead=2  GenericContribute=4  ForcePush=8  CreateBranch=16
+#   CreateTag=32   PullRequestContribute=16384
+ALLOW=$((2 + 4 + 8 + 16 + 32 + 16384))
+
+# SUBJECT: the build identity's descriptor. Find it with
+#   az devops security permission list --id "$NS_ID" --org "$ORG" \
+#     --token "repoV2/$PROJECT_ID/$REPO_ID"
+# or the Identities REST API (search by display name
+# "<Project> Build Service (<Org>)").
+az devops security permission update \
+  --org "$ORG" \
+  --id "$NS_ID" \
+  --subject "$SUBJECT" \
+  --token "repoV2/$PROJECT_ID/$REPO_ID" \
+  --allow-bit "$ALLOW"
+```
+
+## Branch policy guidance
+
+release-please builds the changelog from conventional commit subjects on the
+target branch. With squash merge, each PR's title becomes its commit subject, so
+**PR titles must be conventional commits** (`feat: ...`, `fix(api): ...`).
+A title like `Update widget` won't show up in the changelog and won't bump the
+version.
+
+- Use **squash merge** on the target branch (Branch policies > Limit merge
+  types).
+- Keep the default completion message, `Merged PR <n>: <title>`. release-please
+  strips the `Merged PR <n>: ` prefix and links the entry to the PR. Replacing
+  the first line with the bare PR title also works, but you lose the PR link.
+  Don't hand-edit the first line into something non-conventional.
+- Enforce conventional titles with a PR status check or a build validation
+  step. Azure Repos has no built-in title lint.
+- If you apply branch policies by wildcard (for example `*`), exclude
+  `release-please--*` and `*--release-notes`. Otherwise the build identity
+  can't push to them without Bypass policies.
+
+## Differences from GitHub
+
+| Area            | Azure DevOps behaviour                                                                                                                                                |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Releases        | No release object. A release is an **annotated tag** on the merge commit, and its message is the release notes. Release links point to `_git/<repo>?version=GT<tag>`. |
+| Release flags   | `draft: true` is an error. `prerelease`, `make-latest` and `force-tag` are ignored with a warning.                                                                     |
+| PR body size    | Capped at **4000 chars**. Longer notes are written to `release-notes.md` on a `<release-branch>--release-notes` branch, and the PR links to it.                         |
+| Changelog type  | `changelog-type: github` is not supported (there's no release-notes generator). Use the default.                                                                       |
+| Forks           | Not supported. `fork: true` is an error.                                                                                                                               |
+| Labels          | Map to Azure DevOps PR tags (`autorelease: pending` / `autorelease: tagged`).                                                                                          |
+| `#n` references | Link to **work items** (`_workitems/edit/n`), not PRs. Compare links use `branchCompare`.                                                                              |
+
+## CI loops
+
+release-please pushes `release-please--*` (and `*--release-notes`) branches
+using the build identity. Unless you exclude them, those pushes can trigger
+the same pipeline:
+
+```yaml
+trigger:
+  branches:
+    include: [main]
+    exclude: ['release-please--*', '*--release-notes']
+```
+
+- PR validation (branch policy build validation) still runs on the release PR.
+  That's usually what you want.
+- If your pipelines trigger on tags, the pushed `v*` tag starts them too. That
+  can be your publish trigger. Otherwise exclude tags.
+- YAML `trigger` only applies on the branch where the YAML lives. Classic
+  pipelines and other YAML pipelines in the same repo need their own excludes.
+
+## Troubleshooting
+
+| Symptom                                                 | Cause and fix                                                                                                                                                                                                         |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `403` on `git push` (or `TF401027`)                     | Missing permission, or you granted it to the wrong identity. Check the table above and **Limit job authorization scope**.                                                                                             |
+| `400` on `git push` / fetch                             | Duplicate `Authorization` header: the checkout's persisted header plus release-please's own. Pass `--local-path $(Build.SourcesDirectory)` with `persistCredentials: true`, and release-please won't add a second one. |
+| API calls fail with "unexpected non-API response"       | Bad or expired token. ADO returns a 203 or an HTML sign-in page instead of a 401.                                                                                                                                      |
+| Wrong or huge version bump, or "no previous release"    | Shallow clone without tags. Set `fetchDepth: 0` on the checkout.                                                                                                                                                       |
+| Release PR never tagged                                 | The merged PR lost its `autorelease: pending` tag, or `github-release` ran on a different target branch.                                                                                                              |
+| Commits missing from the changelog                      | PR title or merge subject isn't a conventional commit. See [Branch policy guidance](#branch-policy-guidance).                                                                                                          |
+
+## Manual verification checklist
+
+The automated suite exercises the full flow against a local git origin and a
+faked REST API (`test/azure-devops/e2e.ts`). These behaviours depend on the real
+service, so check them once against a scratch repo (a PAT works for
+`--token`):
+
+- [ ] **(a)** `release-pr` creates a PR with the `autorelease: pending` tag,
+      and the description renders correctly, including `<details>` blocks.
+- [ ] **(b)** The PR list API response (`GET .../pullrequests`) includes
+      `labels`. release-please finds merged release PRs by their labels in
+      that response.
+- [ ] **(c)** Adding a label that's already on the PR doesn't fail the run.
+      Record whether ADO answers 200 or 409.
+- [ ] **(d)** Creating a PR with an empty `labels` list is accepted
+      (`skip-labeling: true`).
+- [ ] **(e)** After a squash merge, `github-release` creates an annotated tag
+      on the **merge commit on the target branch** (`lastMergeCommit`), and
+      swaps the tags to `autorelease: tagged`.
+- [ ] **(f)** Pushes by the build identity to `release-please--*` (and the
+      release tag) trigger CI, or don't, as your trigger excludes say.
+- [ ] **(g)** A second `release-pr` run, after another commit lands, updates
+      the existing PR. This force-pushes the branch, which confirms the Force
+      push permission.

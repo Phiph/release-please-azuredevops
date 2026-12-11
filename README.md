@@ -214,6 +214,8 @@ The easiest way to run Release Please is as a GitHub action. Please see [googlea
 
 Please see [Running release-please CLI](docs/cli.md) for all the configuration options.
 
+For Azure DevOps (Azure Repos + Azure Pipelines), see [Azure DevOps](docs/azure-devops.md).
+
 ## Bootstrapping your Repository
 
 Release Please looks at commits since your last release tag. It may or may not be able to find
