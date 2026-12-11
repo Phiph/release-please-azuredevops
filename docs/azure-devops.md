@@ -155,11 +155,12 @@ az devops security permission namespace show --id "$NS_ID" --org "$ORG" \
 # Force push is left out on purpose; see the branch-scoped option below.
 ALLOW=$((2 + 4 + 16 + 32 + 16384))
 
-# SUBJECT: the build identity's descriptor. Find it with
-#   az devops security permission list --id "$NS_ID" --org "$ORG" \
-#     --token "repoV2/$PROJECT_ID/$REPO_ID"
-# or the Identities REST API (search by display name
-# "<Project> Build Service (<Org>)").
+# SUBJECT: the build identity's graph subject descriptor (starts "svc.").
+# The identity descriptor ("Microsoft.TeamFoundation.ServiceIdentity;...")
+# fails with "descriptors element.IdentityType". Look up the identity id
+# (Identities REST API, searchFilter=General, filterValue
+# "<Project> Build Service (<Org>)"), then resolve it:
+#   GET https://vssps.dev.azure.com/<org>/_apis/graph/descriptors/<identity id>?api-version=7.1-preview.1
 az devops security permission update \
   --org "$ORG" \
   --id "$NS_ID" \
