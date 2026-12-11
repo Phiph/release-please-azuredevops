@@ -59,8 +59,8 @@ src/azure-devops/local-azure-devops.ts NEW  Scm implementation (Tasks 6–8)
 src/azure-devops/changelog-notes.ts  NEW  ADO link rewriting (Task 9)
 src/bin/release-please.ts            MOD  --provider flag (Task 9)
 src/index.ts                         MOD  export LocalAzureDevOps (Task 9)
-test/helpers/git-fixture.ts          NEW  hermetic bare-origin + clone fixture (Task 1)
-test/helpers/fake-fetch.ts           NEW  route-table fake fetch (Task 4)
+test/support/git-fixture.ts          NEW  hermetic bare-origin + clone fixture (Task 1)
+test/support/fake-fetch.ts           NEW  route-table fake fetch (Task 4)
 test/local-git-repository.ts         NEW
 test/azure-devops/*.ts               NEW
 docs/azure-devops.md                 NEW  usage + permissions (Task 10)
@@ -71,7 +71,7 @@ docs/azure-devops.md                 NEW  usage + permissions (Task 10)
 ### Task 1: Extract `LocalGitRepository` (pure refactor)
 
 **Files:**
-- Create: `src/local-git-repository.ts`, `test/helpers/git-fixture.ts`, `test/local-git-repository.ts`
+- Create: `src/local-git-repository.ts`, `test/support/git-fixture.ts`, `test/local-git-repository.ts`
 - Modify: `src/local-github.ts` (the `create`, file-read, find-files, `ensureRef`, `mergeCommitIterator` git-log and `tagIterator` bodies, plus `globToRegex`)
 
 **Interfaces:**
@@ -179,7 +179,7 @@ docs/azure-devops.md                 NEW  usage + permissions (Task 10)
 ### Task 4: ADO URL parsing + REST client core
 
 **Files:**
-- Create: `src/azure-devops/repository-url.ts`, `src/azure-devops/api.ts`, `test/helpers/fake-fetch.ts`
+- Create: `src/azure-devops/repository-url.ts`, `src/azure-devops/api.ts`, `test/support/fake-fetch.ts`
 - Test: `test/azure-devops/repository-url.ts`, `test/azure-devops/api.ts`
 
 **Interfaces:**
@@ -288,6 +288,7 @@ docs/azure-devops.md                 NEW  usage + permissions (Task 10)
     readonly repository: Repository;            // {owner: project, repo, defaultBranch}
     readonly maxPullRequestBodySize = 4000;
     readonly webUrl: string;
+    readonly coordinates: AzureDevOpsRepoCoordinates; // = api.coordinates
     constructor(repository: Repository, api: AzureDevOpsApi, git: LocalGitRepository, webUrl: string, options?: {logger?: Logger});
   }
   ```
@@ -352,13 +353,13 @@ docs/azure-devops.md                 NEW  usage + permissions (Task 10)
 ### Task 8: `LocalAzureDevOps` write side
 
 **Files:**
-- Modify: `src/azure-devops/local-azure-devops.ts`
+- Modify: `src/azure-devops/local-azure-devops.ts`, `src/local-git-repository.ts` (add `buildChangeSet`)
 - Test: `test/azure-devops/local-azure-devops.ts`
 
 **Interfaces:**
 - Consumes: Task 2 plumbing, Task 5 API
 - Produces the implementations of these `Scm` methods:
-  - `buildChangeSet`: copy `LocalGitHub`'s implementation.
+  - `buildChangeSet`: delegate to a new `LocalGitRepository.buildChangeSet(updates: Update[], ref: string): Promise<ScmChangeSet>` (add it in this task, same logic as `LocalGitHub.buildChangeSet` but reading via `getFileContentsOnBranch`). Leave `LocalGitHub` untouched.
   - `createPullRequest(pr, target, message, updates, options)`:
     1. If `options.fork` is set → throw `ConfigurationError('forks are not supported on Azure DevOps', ...)`.
     2. If the changeset is empty → return the same `number: 0` placeholder that `LocalGitHub` returns.
