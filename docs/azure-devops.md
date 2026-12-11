@@ -80,6 +80,22 @@ Notes:
   `.release-please-manifest.json` in the repo. See
   [manifest-releaser.md](manifest-releaser.md).
 
+## Publishing the fork
+
+[`azure-pipelines.publish.yml`](../azure-pipelines.publish.yml) publishes
+`@access/release-please` when a `v*` tag is pushed. That includes the tags
+release-please creates for this repo, so the fork releases itself. The pipeline
+runs `npm ci`, `npm run compile` and `npm test`, writes an `.npmrc` pointing at
+the feed, runs `npmAuthenticate@0`, then `npm publish`.
+
+- Set the pipeline variable `ARTIFACTS_FEED_URL` to the feed's npm registry
+  URL (`https://pkgs.dev.azure.com/<org>/<project>/_packaging/<feed>/npm/registry/`).
+- Give the build identity the Feed Publisher (Contributor) role on the feed.
+- Consumers use the same feed, as in the quick start above. Their repo's
+  `.npmrc` needs the same `registry=` and `always-auth=true` lines.
+- `@access` is a placeholder scope. Change `name` in `package.json` if the org
+  picks a different one.
+
 ## Permissions
 
 Grant these to the build identity on the repository (Project settings >
