@@ -363,6 +363,7 @@ export class LocalGitRepository {
             [
               'update-index',
               '--add',
+              '--replace',
               '--cacheinfo',
               `${diff.mode},${blob},${file}`,
             ],
