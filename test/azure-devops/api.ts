@@ -287,3 +287,227 @@ describe('AzureDevOpsApi', () => {
     }
   });
 });
+
+describe('AzureDevOpsApi pull requests', () => {
+  const repoPath = '/acme/Platform/_apis/git/repositories/svc';
+  const rawPr = (id: number, extra: Record<string, unknown> = {}) => ({
+    pullRequestId: id,
+    sourceRefName: 'refs/heads/release-please--branches--main',
+    targetRefName: 'refs/heads/main',
+    title: 'chore(main): release 1.0.0',
+    description: 'body',
+    status: 'completed',
+    labels: [{name: 'autorelease: pending'}],
+    lastMergeCommit: {commitId: 'mergesha'},
+    lastMergeSourceCommit: {commitId: 'srcsha'},
+    ...extra,
+  });
+  const page = (start: number, n: number) =>
+    Array.from({length: n}, (_, i) => rawPr(start + i));
+
+  it('pullRequestIterator maps completed PR', async () => {
+    const f = fakeFetch([
+      {
+        method: 'GET',
+        path: /\/pullrequests$/,
+        body: ({url}: {url: URL}) => ({
+          value: url.searchParams.get('$skip') === '0' ? [rawPr(7)] : [],
+        }),
+      },
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    const out = [];
+    for await (const pr of api.pullRequestIterator('main', 'MERGED')) {
+      out.push(pr);
+    }
+    expect(out).to.deep.equal([
+      {
+        number: 7,
+        headBranchName: 'release-please--branches--main',
+        baseBranchName: 'main',
+        title: 'chore(main): release 1.0.0',
+        body: 'body',
+        labels: ['autorelease: pending'],
+        mergeCommitOid: 'mergesha',
+        sha: 'srcsha',
+        files: [],
+      },
+    ]);
+    const q = f.calls[0].url.searchParams;
+    expect(f.calls[0].url.pathname).to.equal(`${repoPath}/pullrequests`);
+    expect(q.get('searchCriteria.status')).to.equal('completed');
+    expect(q.get('searchCriteria.targetRefName')).to.equal('refs/heads/main');
+    expect(q.get('$top')).to.equal('100');
+  });
+
+  it('pullRequestIterator omits mergeCommitOid unless completed', async () => {
+    const f = fakeFetch([
+      {
+        method: 'GET',
+        path: /\/pullrequests$/,
+        body: ({url}: {url: URL}) => ({
+          value:
+            url.searchParams.get('$skip') === '0'
+              ? [rawPr(1, {status: 'active', description: undefined})]
+              : [],
+        }),
+      },
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    const out = [];
+    for await (const pr of api.pullRequestIterator('main')) {
+      out.push(pr);
+    }
+    expect(out[0].mergeCommitOid).to.be.undefined;
+    expect(out[0].body).to.equal('');
+    expect(f.calls[0].url.searchParams.get('searchCriteria.status')).to.equal(
+      'active'
+    );
+  });
+
+  it('pullRequestIterator pages with $skip until empty page', async () => {
+    const f = fakeFetch([
+      {
+        method: 'GET',
+        path: /\/pullrequests$/,
+        body: ({url}: {url: URL}) => {
+          const skip = Number(url.searchParams.get('$skip'));
+          return {value: skip < 200 ? page(skip, 100) : []};
+        },
+      },
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    let count = 0;
+    for await (const _ of api.pullRequestIterator('main')) {
+      count++;
+    }
+    expect(count).to.equal(200);
+    expect(f.calls.map(c => c.url.searchParams.get('$skip'))).to.deep.equal([
+      '0',
+      '100',
+      '200',
+    ]);
+  });
+
+  it('pullRequestIterator stops at maxResults', async () => {
+    const f = fakeFetch([
+      {
+        method: 'GET',
+        path: /\/pullrequests$/,
+        body: ({url}: {url: URL}) => ({
+          value: page(Number(url.searchParams.get('$skip')), 100),
+        }),
+      },
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    let count = 0;
+    for await (const _ of api.pullRequestIterator('main', 'OPEN', 5)) {
+      count++;
+    }
+    expect(count).to.equal(5);
+    expect(f.calls).to.have.length(1);
+  });
+
+  it('getPullRequest and updatePullRequest map the response', async () => {
+    const f = fakeFetch([
+      {method: 'GET', path: /\/pullrequests\/9$/, body: rawPr(9)},
+      {method: 'PATCH', path: /\/pullrequests\/9$/, body: rawPr(9)},
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    expect((await api.getPullRequest(9)).number).to.equal(9);
+    await api.updatePullRequest(9, {title: 't', description: 'd'});
+    expect(f.calls[1].method).to.equal('PATCH');
+    expect(f.calls[1].body).to.deep.equal({title: 't', description: 'd'});
+  });
+
+  it('createPullRequest sends refs/heads prefixed refs and labels', async () => {
+    const f = fakeFetch([
+      {method: 'POST', path: /\/pullrequests$/, body: rawPr(12)},
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    const pr = await api.createPullRequest({
+      sourceBranch: 'rp-branch',
+      targetBranch: 'main',
+      title: 'T',
+      description: 'D',
+      labels: ['autorelease: pending'],
+      draft: true,
+    });
+    expect(pr.number).to.equal(12);
+    expect(f.calls[0].body).to.deep.equal({
+      sourceRefName: 'refs/heads/rp-branch',
+      targetRefName: 'refs/heads/main',
+      title: 'T',
+      description: 'D',
+      isDraft: true,
+      labels: [{name: 'autorelease: pending'}],
+    });
+  });
+
+  it('addLabels posts each label with the preview api version', async () => {
+    const f = fakeFetch([
+      {method: 'POST', path: /\/pullRequests\/5\/labels$/, body: {}},
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    await api.addLabels(5, ['a', 'b']);
+    expect(f.calls.map(c => c.body)).to.deep.equal([{name: 'a'}, {name: 'b'}]);
+    expect(f.calls[0].url.searchParams.get('api-version')).to.equal(
+      '7.1-preview.1'
+    );
+  });
+
+  it('removeLabels encodes names and ignores 404', async () => {
+    const f = fakeFetch([
+      {
+        method: 'DELETE',
+        path: /\/labels\/autorelease%3A%20pending$/,
+        status: 404,
+        body: {message: 'nope'},
+      },
+      {method: 'DELETE', path: /\/labels\/other$/, status: 204},
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    await api.removeLabels(5, ['autorelease: pending', 'other']);
+    expect(f.calls).to.have.length(2);
+    expect(f.calls[0].url.searchParams.get('api-version')).to.equal(
+      '7.1-preview.1'
+    );
+  });
+
+  it('removeLabels rethrows non-404 errors', async () => {
+    const f = fakeFetch([
+      {method: 'DELETE', path: /\/labels\/x$/, status: 403, body: {}},
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    try {
+      await api.removeLabels(5, ['x']);
+      expect.fail('should throw');
+    } catch (e) {
+      expect((e as AzureDevOpsApiError).status).to.equal(403);
+    }
+  });
+
+  it('createComment returns pullrequest web url', async () => {
+    const f = fakeFetch([
+      {
+        method: 'GET',
+        path: /\/_apis\/git\/repositories\/svc$/,
+        body: {
+          id: 'abc',
+          webUrl: 'https://dev.azure.com/acme/Platform/_git/svc',
+          remoteUrl: 'r',
+        },
+      },
+      {method: 'POST', path: /\/pullRequests\/5\/threads$/, body: {id: 1}},
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    const url = await api.createComment(5, 'hello');
+    expect(url).to.equal(
+      'https://dev.azure.com/acme/Platform/_git/svc/pullrequest/5'
+    );
+    expect(f.calls.find(c => c.method === 'POST')!.body).to.deep.equal({
+      comments: [{parentCommentId: 0, content: 'hello', commentType: 1}],
+      status: 1,
+    });
+  });
+});

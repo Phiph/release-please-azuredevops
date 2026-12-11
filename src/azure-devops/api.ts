@@ -15,8 +15,17 @@
 import * as retry from 'async-retry';
 import {Logger, logger as defaultLogger} from '../util/logger';
 import {AzureDevOpsRepoCoordinates} from './repository-url';
+import {PullRequest} from '../pull-request';
 
 const API_VERSION = '7.1';
+const LABELS_API_VERSION = '7.1-preview.1';
+const PAGE_SIZE = 100;
+const REF_PREFIX = 'refs/heads/';
+const STATUS_MAP = {
+  OPEN: 'active',
+  CLOSED: 'abandoned',
+  MERGED: 'completed',
+} as const;
 const MAX_RETRY_AFTER_MS = 30_000;
 
 export interface AzureDevOpsApiOptions {
@@ -36,6 +45,36 @@ export interface AzureDevOpsRepoInfo {
   defaultBranch: string;
   webUrl: string;
   remoteUrl: string;
+}
+
+interface RawPullRequest {
+  pullRequestId: number;
+  sourceRefName: string;
+  targetRefName: string;
+  title: string;
+  description?: string;
+  status?: string;
+  labels?: {name: string}[];
+  lastMergeCommit?: {commitId?: string};
+  lastMergeSourceCommit?: {commitId?: string};
+}
+
+const stripRef = (ref: string) =>
+  ref.startsWith(REF_PREFIX) ? ref.slice(REF_PREFIX.length) : ref;
+
+function toPullRequest(raw: RawPullRequest): PullRequest {
+  return {
+    number: raw.pullRequestId,
+    headBranchName: stripRef(raw.sourceRefName),
+    baseBranchName: stripRef(raw.targetRefName),
+    title: raw.title,
+    body: raw.description ?? '',
+    labels: (raw.labels ?? []).map(l => l.name),
+    mergeCommitOid:
+      raw.status === 'completed' ? raw.lastMergeCommit?.commitId : undefined,
+    sha: raw.lastMergeSourceCommit?.commitId,
+    files: [],
+  };
 }
 
 export class AzureDevOpsApiError extends Error {
@@ -91,6 +130,8 @@ export class AzureDevOpsApi {
   protected readonly logger: Logger;
   private readonly retryMinTimeoutMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
+  private webUrl?: string;
+  private webUrlPromise?: Promise<string>;
 
   constructor(options: AzureDevOpsApiOptions) {
     this.coordinates = options.coordinates;
@@ -115,6 +156,135 @@ export class AzureDevOpsApi {
       webUrl: repo.webUrl,
       remoteUrl: repo.remoteUrl,
     };
+  }
+
+  async *pullRequestIterator(
+    targetBranch: string,
+    status: 'OPEN' | 'CLOSED' | 'MERGED' = 'OPEN',
+    maxResults = Number.MAX_SAFE_INTEGER
+  ): AsyncGenerator<PullRequest> {
+    let skip = 0;
+    let yielded = 0;
+    while (yielded < maxResults) {
+      const {value} = await this.request<{value: RawPullRequest[]}>(
+        'GET',
+        '/pullrequests',
+        {
+          query: {
+            'searchCriteria.status': STATUS_MAP[status],
+            'searchCriteria.targetRefName': `${REF_PREFIX}${targetBranch}`,
+            $top: String(PAGE_SIZE),
+            $skip: String(skip),
+          },
+        }
+      );
+      if (!value || value.length === 0) {
+        return;
+      }
+      for (const raw of value) {
+        yield toPullRequest(raw);
+        if (++yielded >= maxResults) {
+          return;
+        }
+      }
+      skip += value.length;
+    }
+  }
+
+  async getPullRequest(id: number): Promise<PullRequest> {
+    return toPullRequest(
+      await this.request<RawPullRequest>('GET', `/pullrequests/${id}`)
+    );
+  }
+
+  async createPullRequest(input: {
+    sourceBranch: string;
+    targetBranch: string;
+    title: string;
+    description: string;
+    labels: string[];
+    draft: boolean;
+  }): Promise<PullRequest> {
+    return toPullRequest(
+      await this.request<RawPullRequest>('POST', '/pullrequests', {
+        body: {
+          sourceRefName: `${REF_PREFIX}${input.sourceBranch}`,
+          targetRefName: `${REF_PREFIX}${input.targetBranch}`,
+          title: input.title,
+          description: input.description,
+          isDraft: input.draft,
+          labels: input.labels.map(name => ({name})),
+        },
+      })
+    );
+  }
+
+  async updatePullRequest(
+    id: number,
+    input: {title: string; description: string}
+  ): Promise<PullRequest> {
+    return toPullRequest(
+      await this.request<RawPullRequest>('PATCH', `/pullrequests/${id}`, {
+        body: {title: input.title, description: input.description},
+      })
+    );
+  }
+
+  async addLabels(id: number, labels: string[]): Promise<void> {
+    for (const name of labels) {
+      await this.request('POST', `/pullRequests/${id}/labels`, {
+        body: {name},
+        apiVersion: LABELS_API_VERSION,
+      });
+    }
+  }
+
+  async removeLabels(id: number, labels: string[]): Promise<void> {
+    for (const name of labels) {
+      try {
+        await this.request(
+          'DELETE',
+          `/pullRequests/${id}/labels/${encodeURIComponent(name)}`,
+          {apiVersion: LABELS_API_VERSION}
+        );
+      } catch (e) {
+        if (!(e instanceof AzureDevOpsApiError && e.status === 404)) {
+          throw e;
+        }
+      }
+    }
+  }
+
+  /** Posts a comment thread and returns the pull request web URL. */
+  async createComment(id: number, content: string): Promise<string> {
+    await this.request('POST', `/pullRequests/${id}/threads`, {
+      body: {
+        comments: [{parentCommentId: 0, content, commentType: 1}],
+        status: 1,
+      },
+    });
+    await this.loadWebUrl();
+    return this.pullRequestWebUrl(id);
+  }
+
+  /** Fetches (once) the repository web URL needed by pullRequestWebUrl. */
+  async loadWebUrl(): Promise<string> {
+    this.webUrlPromise ??= this.getRepository().then(
+      r => (this.webUrl = r.webUrl),
+      e => {
+        this.webUrlPromise = undefined;
+        throw e;
+      }
+    );
+    return this.webUrlPromise;
+  }
+
+  /** Requires loadWebUrl() (or createComment) to have completed. */
+  pullRequestWebUrl(id: number): string {
+    if (!this.webUrl) {
+      throw new Error('repository web URL not loaded; call loadWebUrl() first');
+    }
+    return `${this.webUrl}/pullrequest/${id}`;
   }
 
   protected async request<T>(
