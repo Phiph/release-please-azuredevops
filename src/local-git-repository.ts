@@ -20,7 +20,7 @@ import * as readline from 'readline';
 import {GitHubFileContents} from '@google-automations/git-file-utils';
 import {FileNotFoundError} from './errors';
 import {ROOT_PROJECT_PATH} from './manifest';
-import {ScmTag, ScmTagIteratorOptions} from './scm';
+import {ScmChangeSet, ScmTag, ScmTagIteratorOptions} from './scm';
 import {Logger} from './util/code-suggester/types';
 import {logger as defaultLogger} from './util/logger';
 
@@ -39,6 +39,16 @@ export interface LocalGitCloneOptions {
   env?: NodeJS.ProcessEnv;
   logger?: Logger;
 }
+
+export interface GitIdentity {
+  name: string;
+  email: string;
+}
+
+export const DEFAULT_GIT_IDENTITY: GitIdentity = {
+  name: 'release-please',
+  email: 'release-please@users.noreply.local',
+};
 
 interface GitOptions {
   env?: NodeJS.ProcessEnv;
@@ -294,6 +304,127 @@ export class LocalGitRepository {
       }
     );
     return {paths, normalizedPrefix};
+  }
+
+  /**
+   * Resolve the identity used for commits/tags: GIT_AUTHOR_* from the
+   * environment win, then the argument, then the default.
+   */
+  private identityEnv(identity?: GitIdentity): NodeJS.ProcessEnv {
+    const env = {...process.env, ...this.env};
+    const name =
+      env.GIT_AUTHOR_NAME || identity?.name || DEFAULT_GIT_IDENTITY.name;
+    const email =
+      env.GIT_AUTHOR_EMAIL || identity?.email || DEFAULT_GIT_IDENTITY.email;
+    return {
+      GIT_AUTHOR_NAME: name,
+      GIT_AUTHOR_EMAIL: email,
+      GIT_COMMITTER_NAME: name,
+      GIT_COMMITTER_EMAIL: email,
+    };
+  }
+
+  /**
+   * Create a commit on top of `baseRef` containing `changes`, using a
+   * temporary index so the working tree and real index are untouched.
+   * Returns the new commit sha.
+   */
+  async commitChangeSet(
+    changes: ScmChangeSet,
+    baseRef: string,
+    message: string,
+    identity?: GitIdentity
+  ): Promise<string> {
+    const resolvedBase = await this.ensureRef(baseRef);
+    const base = (
+      await this.git(['rev-parse', '--verify', resolvedBase])
+    ).trim();
+    const tmpDir = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), 'release-please-index-')
+    );
+    const env = {GIT_INDEX_FILE: path.join(tmpDir, 'index')};
+    try {
+      await this.git(['read-tree', base], {env});
+      for (const [file, diff] of changes) {
+        if (diff.content === null) {
+          await this.git(['update-index', '--force-remove', '--', file], {env});
+        } else {
+          const blob = (
+            await this.git(['hash-object', '-w', '--stdin'], {
+              env,
+              input: diff.content,
+            })
+          ).trim();
+          await this.git(
+            [
+              'update-index',
+              '--add',
+              '--cacheinfo',
+              `${diff.mode},${blob},${file}`,
+            ],
+            {env}
+          );
+        }
+      }
+      const tree = (await this.git(['write-tree'], {env})).trim();
+      const sha = await this.git(
+        ['commit-tree', tree, '-p', base, '-m', message],
+        {env: {...env, ...this.identityEnv(identity)}}
+      );
+      return sha.trim();
+    } finally {
+      await fs.promises.rm(tmpDir, {recursive: true, force: true});
+    }
+  }
+
+  /**
+   * Push `sha` to `remoteRef` (e.g. `refs/heads/x`) on origin.
+   */
+  async pushRef(
+    sha: string,
+    remoteRef: string,
+    options?: {force?: boolean}
+  ): Promise<void> {
+    const args = ['push', 'origin'];
+    if (options?.force) args.push('--force');
+    args.push(`${sha}:${remoteRef}`);
+    await this.git(args);
+  }
+
+  /**
+   * Create an annotated tag at `sha` and push it to origin. Rejects if the
+   * tag already exists on the remote.
+   */
+  async createAnnotatedTag(
+    name: string,
+    sha: string,
+    message: string,
+    identity?: GitIdentity
+  ): Promise<void> {
+    const ref = `refs/tags/${name}`;
+    const remote = await this.git(['ls-remote', '--tags', 'origin', ref]);
+    if (remote.trim()) {
+      throw new Error(`Tag ${name} already exists on remote`);
+    }
+    await this.git(['tag', '-a', name, '-m', message, sha], {
+      env: this.identityEnv(identity),
+    });
+    await this.git(['push', 'origin', `${ref}:${ref}`]);
+  }
+
+  /**
+   * Files changed by `sha` relative to its first parent.
+   */
+  async changedFiles(sha: string): Promise<string[]> {
+    const stdout = await this.git([
+      'diff-tree',
+      '--no-commit-id',
+      '--name-only',
+      '-r',
+      `${sha}^1`,
+      sha,
+    ]);
+    return stdout.split('\n').filter(f => f);
   }
 
   /**

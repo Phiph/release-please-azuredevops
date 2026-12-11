@@ -14,11 +14,14 @@
 import {expect} from 'chai';
 import {describe, it, before, after} from 'mocha';
 import * as fs from 'fs';
+import * as child_process from 'child_process';
 import {
+  DEFAULT_GIT_IDENTITY,
   LocalGitRepository,
   redactUrlCredentials,
 } from '../src/local-git-repository';
 import {FileNotFoundError} from '../src/errors';
+import {ScmChangeSet} from '../src/scm';
 import {createGitFixture, GitFixture} from './support/git-fixture';
 
 describe('LocalGitRepository', () => {
@@ -157,5 +160,131 @@ describe('LocalGitRepository', () => {
       expect(message).to.not.equal('');
       expect(message).to.not.contain('secret');
     });
+  });
+});
+
+describe('LocalGitRepository plumbing writes', () => {
+  let fixture: GitFixture;
+  let repo: LocalGitRepository;
+
+  const sh = (args: string[], cwd: string) =>
+    child_process.execFileSync('git', args, {cwd}).toString().trim();
+
+  before(async () => {
+    fixture = await createGitFixture(
+      [
+        {message: 'feat: first', files: {'a.txt': 'one', 'gone.txt': 'bye'}},
+        {
+          message: 'feat: squash\n\nbody',
+          files: {'b.txt': 'b', 'c/d.txt': 'd'},
+        },
+      ],
+      {tags: {'v1.0.0': 0}}
+    );
+    repo = await LocalGitRepository.clone({
+      url: `file://${fixture.originDir}`,
+      defaultBranch: 'main',
+    });
+  });
+
+  after(async () => {
+    await fixture.cleanup();
+    await fs.promises.rm(repo.cloneDir, {recursive: true, force: true});
+  });
+
+  it('commitChangeSet creates commit on top of base without touching worktree', async () => {
+    const base = sh(['rev-parse', 'origin/main'], repo.cloneDir);
+    const changes: ScmChangeSet = new Map([
+      ['a.txt', {mode: '100644', content: 'two', originalContent: 'one'}],
+      [
+        'new.sh',
+        {mode: '100755', content: '#!/bin/sh\n', originalContent: null},
+      ],
+    ]);
+    const sha = await repo.commitChangeSet(changes, 'origin/main', 'chore: x');
+    expect(sh(['show', `${sha}:a.txt`], repo.cloneDir)).to.equal('two');
+    expect(sh(['ls-tree', sha, 'new.sh'], repo.cloneDir)).to.contain('100755');
+    expect(sh(['rev-parse', `${sha}^`], repo.cloneDir)).to.equal(base);
+    expect(sh(['status', '--porcelain'], repo.cloneDir)).to.equal('');
+    expect(
+      sh(['log', '-1', '--format=%an <%ae>', sha], repo.cloneDir)
+    ).to.equal(`${DEFAULT_GIT_IDENTITY.name} <${DEFAULT_GIT_IDENTITY.email}>`);
+  });
+
+  it('commitChangeSet uses the identity argument', async () => {
+    const sha = await repo.commitChangeSet(
+      new Map([
+        ['z.txt', {mode: '100644', content: 'z', originalContent: null}],
+      ]),
+      'origin/main',
+      'chore: id',
+      {name: 'Bot', email: 'bot@example.com'}
+    );
+    expect(
+      sh(['log', '-1', '--format=%an <%ae> %cn', sha], repo.cloneDir)
+    ).to.equal('Bot <bot@example.com> Bot');
+  });
+
+  it('commitChangeSet deletes file when content is null', async () => {
+    const sha = await repo.commitChangeSet(
+      new Map([
+        ['gone.txt', {mode: '100644', content: null, originalContent: 'bye'}],
+      ]),
+      'origin/main',
+      'chore: rm'
+    );
+    expect(
+      sh(['ls-tree', '-r', '--name-only', sha], repo.cloneDir)
+    ).to.not.contain('gone.txt');
+    expect(sh(['ls-tree', '-r', '--name-only', sha], repo.cloneDir)).to.contain(
+      'a.txt'
+    );
+  });
+
+  it('pushRef force-updates remote branch', async () => {
+    const ref = 'refs/heads/release-please--branches--main';
+    const first = await repo.commitChangeSet(
+      new Map([
+        ['a.txt', {mode: '100644', content: '1', originalContent: 'one'}],
+      ]),
+      'origin/main',
+      'chore: one'
+    );
+    const second = await repo.commitChangeSet(
+      new Map([
+        ['a.txt', {mode: '100644', content: '2', originalContent: 'one'}],
+      ]),
+      'origin/main',
+      'chore: two'
+    );
+    await repo.pushRef(first, ref);
+    expect(sh(['rev-parse', ref], fixture.originDir)).to.equal(first);
+    await repo.pushRef(second, ref, {force: true});
+    expect(sh(['rev-parse', ref], fixture.originDir)).to.equal(second);
+  });
+
+  it('createAnnotatedTag pushes tag', async () => {
+    const sha = sh(['rev-parse', 'origin/main'], repo.cloneDir);
+    await repo.createAnnotatedTag('v1.1.0', sha, 'Release v1.1.0');
+    expect(
+      sh(['cat-file', '-t', 'refs/tags/v1.1.0'], fixture.originDir)
+    ).to.equal('tag');
+  });
+
+  it('createAnnotatedTag rejects when remote tag exists', async () => {
+    const sha = sh(['rev-parse', 'origin/main'], repo.cloneDir);
+    let error: unknown;
+    try {
+      await repo.createAnnotatedTag('v1.0.0', sha, 'again');
+    } catch (err) {
+      error = err;
+    }
+    expect(error).to.be.instanceOf(Error);
+    expect((error as Error).message).to.match(/already exists/);
+  });
+
+  it('changedFiles returns files of a squash commit', async () => {
+    const sha = sh(['rev-parse', 'origin/main'], repo.cloneDir);
+    expect((await repo.changedFiles(sha)).sort()).to.eql(['b.txt', 'c/d.txt']);
   });
 });
