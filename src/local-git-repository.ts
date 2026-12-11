@@ -455,9 +455,13 @@ export class LocalGitRepository {
     // A stale local tag (e.g. from a failed earlier push) must not look like
     // an existing release.
     await this.git(['tag', '-d', name]).catch(() => undefined);
-    await this.git(['tag', '-a', name, '-m', message, sha], {
-      env: this.identityEnv(identity),
-    });
+    // The default --cleanup=strip would drop Markdown `#` heading lines.
+    await this.git(
+      ['tag', '-a', '--cleanup=verbatim', name, '-m', message, sha],
+      {
+        env: this.identityEnv(identity),
+      }
+    );
     try {
       await this.git(['push', 'origin', `${ref}:${ref}`]);
     } catch (err) {

@@ -271,6 +271,19 @@ describe('LocalGitRepository plumbing writes', () => {
     ).to.equal('tag');
   });
 
+  it('createAnnotatedTag keeps Markdown headings in the message', async () => {
+    const sha = sh(['rev-parse', 'origin/main'], repo.cloneDir);
+    const notes =
+      '## [1.1.0](https://example.com/compare)\n\n### Features\n\n* x';
+    await repo.createAnnotatedTag('v1.2.0', sha, notes);
+    const contents = child_process
+      .execFileSync('git', ['tag', '-l', '--format=%(contents)', 'v1.2.0'], {
+        cwd: fixture.originDir,
+      })
+      .toString();
+    expect(contents.replace(/\n+$/, '')).to.equal(notes);
+  });
+
   it('createAnnotatedTag rejects when remote tag exists', async () => {
     const sha = sh(['rev-parse', 'origin/main'], repo.cloneDir);
     let error: unknown;
