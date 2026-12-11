@@ -59,11 +59,13 @@ export interface LocalAzureDevOpsCreateOptions {
 }
 
 /**
- * Git env vars carrying an Authorization extraheader. Passed via env (not
- * argv) so the token never shows up in process listings or logs.
+ * Git env vars carrying an Authorization extraheader, scoped to the Azure
+ * DevOps collection URL (git matches `http.<url>.*` by prefix). Passed via
+ * env (not argv) so the token never shows up in process listings or logs.
  */
 export function gitAuthEnv(
   token: string,
+  collectionUrl: string,
   baseEnv: NodeJS.ProcessEnv = process.env
 ): NodeJS.ProcessEnv {
   const basic = Buffer.from(`:${token}`).toString('base64');
@@ -72,7 +74,7 @@ export function gitAuthEnv(
   const n = Number.isNaN(parsed) || parsed < 0 ? 0 : parsed;
   return {
     GIT_CONFIG_COUNT: String(n + 1),
-    [`GIT_CONFIG_KEY_${n}`]: 'http.extraheader',
+    [`GIT_CONFIG_KEY_${n}`]: `http.${collectionUrl}/.extraheader`,
     [`GIT_CONFIG_VALUE_${n}`]: `AUTHORIZATION: basic ${basic}`,
   };
 }
@@ -131,7 +133,13 @@ export class LocalAzureDevOps implements Scm {
       defaultBranch,
       localRepoPath: options.localRepoPath,
       cloneDepth: options.cloneDepth,
-      env: options.localRepoPath ? undefined : gitAuthEnv(options.token),
+      // Scope auth to the collection of the URL git actually talks to.
+      env: options.localRepoPath
+        ? undefined
+        : gitAuthEnv(
+            options.token,
+            parseAzureDevOpsRepoUrl(info.remoteUrl).collectionUrl
+          ),
       logger,
     });
     return new LocalAzureDevOps(
@@ -419,7 +427,18 @@ export class LocalAzureDevOps implements Scm {
       false
     )) {
       if (open.headBranchName === pullRequest.headBranchName) {
-        return this.api.updatePullRequest(open.number, {title, description});
+        const updated = await this.api.updatePullRequest(open.number, {
+          title,
+          description,
+        });
+        const missing = pullRequest.labels.filter(
+          l => !open.labels.includes(l)
+        );
+        if (missing.length === 0) {
+          return updated;
+        }
+        await this.api.addLabels(open.number, missing);
+        return {...updated, labels: [...updated.labels, ...missing]};
       }
     }
     return this.api.createPullRequest({

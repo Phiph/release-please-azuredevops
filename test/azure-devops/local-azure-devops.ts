@@ -350,10 +350,10 @@ describe('LocalAzureDevOps.create', () => {
   });
 
   it('gitAuthEnv builds an extraheader via env config', () => {
-    const env = gitAuthEnv('tok', {});
+    const env = gitAuthEnv('tok', 'https://dev.azure.com/acme', {});
     expect(env).to.eql({
       GIT_CONFIG_COUNT: '1',
-      GIT_CONFIG_KEY_0: 'http.extraheader',
+      GIT_CONFIG_KEY_0: 'http.https://dev.azure.com/acme/.extraheader',
       GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(':tok').toString(
         'base64'
       )}`,
@@ -361,13 +361,18 @@ describe('LocalAzureDevOps.create', () => {
   });
 
   it('gitAuthEnv appends after existing GIT_CONFIG entries', () => {
-    const env = gitAuthEnv('tok', {GIT_CONFIG_COUNT: '2'});
+    const env = gitAuthEnv('tok', 'https://dev.azure.com/acme', {
+      GIT_CONFIG_COUNT: '2',
+    });
     expect(env.GIT_CONFIG_COUNT).to.equal('3');
-    expect(env.GIT_CONFIG_KEY_2).to.equal('http.extraheader');
+    expect(env.GIT_CONFIG_KEY_2).to.equal(
+      'http.https://dev.azure.com/acme/.extraheader'
+    );
     expect(env.GIT_CONFIG_VALUE_2).to.match(/^AUTHORIZATION: basic /);
     expect(env.GIT_CONFIG_KEY_0).to.be.undefined;
     expect(
-      gitAuthEnv('tok', {GIT_CONFIG_COUNT: 'x'}).GIT_CONFIG_COUNT
+      gitAuthEnv('tok', 'https://dev.azure.com/acme', {GIT_CONFIG_COUNT: 'x'})
+        .GIT_CONFIG_COUNT
     ).to.equal('1');
   });
 
@@ -435,7 +440,13 @@ describe('LocalAzureDevOps.create', () => {
       fetch: fakeFetch([repoRoute('refs/heads/develop')]),
     });
     const opts = clone.firstCall.args[0];
-    expect(opts.env?.GIT_CONFIG_VALUE_0).to.match(/^AUTHORIZATION: basic /);
+    const n = Number(opts.env?.GIT_CONFIG_COUNT) - 1;
+    expect(opts.env?.[`GIT_CONFIG_KEY_${n}`]).to.equal(
+      'http.https://dev.azure.com/acme/.extraheader'
+    );
+    expect(opts.env?.[`GIT_CONFIG_VALUE_${n}`]).to.match(
+      /^AUTHORIZATION: basic /
+    );
     expect(opts.defaultBranch).to.equal('main');
     expect(opts.cloneDepth).to.equal(5);
     expect(opts.logger).to.equal(logger);
@@ -568,6 +579,30 @@ describe('LocalAzureDevOps write side', () => {
       description: 'new',
     });
     expect(await originGit(['show', `${head}:a.txt`])).to.equal('a!');
+  });
+
+  it('createPullRequest restores missing labels on an existing PR', async () => {
+    const {scm, f} = build([
+      {
+        method: 'GET',
+        path: /\/pullrequests$/,
+        body: {value: [{...adoPr(5), labels: [{name: 'other'}]}]},
+      },
+      {
+        method: 'PATCH',
+        path: /\/pullrequests\/5$/,
+        body: {...adoPr(5), labels: [{name: 'other'}]},
+      },
+      {method: 'POST', path: /\/pullRequests\/5\/labels$/, body: {}},
+    ]);
+    const result = await scm.createPullRequest(pr('new'), 'main', 'm', [
+      update('a.txt', '!'),
+    ]);
+    const labelPosts = f.calls.filter(c => c.url.pathname.endsWith('/labels'));
+    expect(labelPosts.map(c => c.body)).to.eql([
+      {name: 'autorelease: pending'},
+    ]);
+    expect(result.labels).to.eql(['other', 'autorelease: pending']);
   });
 
   it('createPullRequest returns placeholder without pushing when nothing changes', async () => {

@@ -23,7 +23,8 @@ pool:
 steps:
   - checkout: self
     persistCredentials: true # reuse the job's auth header for git push
-    fetchDepth: 0 # full history and tags
+    fetchDepth: 0 # full history
+    fetchTags: true # release detection relies on tags
 
   - task: UseNode@1
     inputs:
@@ -208,7 +209,7 @@ version.
 
 | Area            | Azure DevOps behaviour                                                                                                                                                |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Releases        | No release object. A release is an **annotated tag** on the merge commit, and its message is the release notes. Release links point to `_git/<repo>?version=GT<tag>`. |
+| Releases        | No release object. A release is an **annotated tag** on the merge commit, and its message holds the full release notes, including headings. Release links point to `_git/<repo>?version=GT<tag>`. |
 | Release flags   | `draft: true` is an error. `prerelease`, `make-latest` and `force-tag` are ignored with a warning.                                                                     |
 | PR body size    | Capped at **4000 chars**. Longer notes are written to `release-notes.md` on a `<release-branch>--release-notes` branch, and the PR links to it.                         |
 | Changelog type  | `changelog-type: github` is not supported (there's no release-notes generator). Use the default.                                                                       |
@@ -274,3 +275,6 @@ service, so check them once against a scratch repo (a PAT works for
       the existing PR. This force-pushes the branch the build identity
       created, which confirms the creator's Force push grant without an
       explicit Force push permission.
+- [ ] **(h)** The PR list truncates descriptions at 400 chars. Confirm a
+      release PR with a long body is released with full notes (the provider
+      re-fetches long descriptions).
