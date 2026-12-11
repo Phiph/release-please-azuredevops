@@ -231,8 +231,10 @@ export class AzureDevOpsApi {
     labels: string[];
     draft: boolean;
   }): Promise<PullRequest> {
-    return toPullRequest(
-      await this.request<RawPullRequest>('POST', '/pullrequests', {
+    const created = await this.request<RawPullRequest>(
+      'POST',
+      '/pullrequests',
+      {
         body: {
           sourceRefName: `${REF_PREFIX}${input.sourceBranch}`,
           targetRefName: `${REF_PREFIX}${input.targetBranch}`,
@@ -240,12 +242,16 @@ export class AzureDevOpsApi {
           description: input.description,
           isDraft: input.draft,
           labels: input.labels.map(name => ({name})),
-          // Preselect squash in the completion dialog; release-please expects
-          // release PRs to be squash-merged.
-          completionOptions: {mergeStrategy: 'squash'},
         },
-      })
+      }
     );
+    // Preselect squash in the completion dialog; release-please expects
+    // release PRs to be squash-merged. ADO ignores completionOptions on
+    // create, so set it with a follow-up PATCH.
+    await this.request('PATCH', `/pullrequests/${created.pullRequestId}`, {
+      body: {completionOptions: {mergeStrategy: 'squash'}},
+    });
+    return toPullRequest(created);
   }
 
   async updatePullRequest(
@@ -268,12 +274,16 @@ export class AzureDevOpsApi {
         `/pullrequests/${id}`
       );
       if (old.status !== 'abandoned') throw e;
+      // A single-PR GET carries no labels; read them from their endpoint.
+      const {value: oldLabels} = await this.request<{
+        value: {name: string}[];
+      }>('GET', `/pullRequests/${id}/labels`, {apiVersion: LABELS_API_VERSION});
       return this.createPullRequest({
         sourceBranch: stripRef(old.sourceRefName),
         targetBranch: stripRef(old.targetRefName),
         title: input.title,
         description: input.description,
-        labels: (old.labels ?? [])
+        labels: oldLabels
           .map(l => l.name)
           .filter(name => name !== SNOOZE_LABEL),
         draft: false,

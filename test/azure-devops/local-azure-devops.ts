@@ -560,6 +560,7 @@ describe('LocalAzureDevOps write side', () => {
     const {scm, f} = build([
       {method: 'GET', path: /\/pullrequests$/, body: {value: []}},
       {method: 'POST', path: /\/pullrequests$/, body: adoPr(11)},
+      {method: 'PATCH', path: /\/pullrequests\/11$/, body: adoPr(11)},
     ]);
     const result = await scm.createPullRequest(pr(), 'main', 'chore: release', [
       update('a.txt', '!'),
@@ -636,6 +637,7 @@ describe('LocalAzureDevOps write side', () => {
     const {scm} = build([
       {method: 'GET', path: /\/pullrequests$/, body: {value: []}},
       {method: 'POST', path: /\/pullrequests$/, body: adoPr(12)},
+      {method: 'PATCH', path: /\/pullrequests\/12$/, body: adoPr(12)},
     ]);
     await scm.createPullRequest(pr(), 'main', 'm', [update('a.txt', '!')]);
     expect(await originGit(['show', `${head}:a.txt`])).to.equal('newer!');
@@ -645,6 +647,7 @@ describe('LocalAzureDevOps write side', () => {
     const {scm, f} = build([
       {method: 'GET', path: /\/pullrequests$/, body: {value: []}},
       {method: 'POST', path: /\/pullrequests$/, body: adoPr(13)},
+      {method: 'PATCH', path: /\/pullrequests\/13$/, body: adoPr(13)},
     ]);
     const handler = new FilePullRequestOverflowHandler(scm);
     const body = await handler.handleOverflow(releasePr('x'.repeat(5000)));
@@ -691,6 +694,7 @@ describe('LocalAzureDevOps write side', () => {
     const {scm, f} = build([
       {method: 'GET', path: /\/pullrequests$/, body: {value: []}},
       {method: 'POST', path: /\/pullrequests$/, body: adoPr(14)},
+      {method: 'PATCH', path: /\/pullrequests\/14$/, body: adoPr(14)},
     ]);
     await scm.createPullRequest(pr('y'.repeat(5000)), 'main', 'm', [
       update('a.txt', '!'),
@@ -705,6 +709,7 @@ describe('LocalAzureDevOps write side', () => {
     const {scm, f} = build([
       {method: 'GET', path: /\/pullrequests$/, body: {value: []}},
       {method: 'POST', path: /\/pullrequests$/, body: adoPr(15)},
+      {method: 'PATCH', path: /\/pullrequests\/15$/, body: adoPr(15)},
     ]);
     await scm.createPullRequest(pr(), 'main', 'm', [update('a.txt', '!')], {
       draft: true,

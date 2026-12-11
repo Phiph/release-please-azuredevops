@@ -482,35 +482,54 @@ describe('AzureDevOpsApi pull requests', () => {
         status: 400,
         body: notEditable,
       },
+      // A single-PR GET carries no labels in the real service.
       {
         method: 'GET',
         path: /\/pullrequests\/9$/,
-        body: rawPr(9, {
-          status: 'abandoned',
-          labels: [
-            {name: 'autorelease: pending'},
-            {name: 'autorelease: snooze'},
+        body: rawPr(9, {status: 'abandoned', labels: undefined}),
+      },
+      {
+        method: 'GET',
+        path: /\/pullRequests\/9\/labels$/,
+        body: {
+          value: [
+            {id: 'l1', name: 'autorelease: pending'},
+            {id: 'l2', name: 'autorelease: snooze'},
           ],
-        }),
+        },
       },
       {
         method: 'POST',
         path: /\/pullrequests$/,
         body: rawPr(13, {status: 'active'}),
       },
+      {
+        method: 'PATCH',
+        path: /\/pullrequests\/13$/,
+        body: rawPr(13, {status: 'active'}),
+      },
     ]);
     const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
     const pr = await api.updatePullRequest(9, {title: 't', description: 'd'});
     expect(pr.number).to.equal(13);
-    expect(f.calls.map(c => c.method)).to.eql(['PATCH', 'GET', 'POST']);
-    expect(f.calls[2].body).to.deep.equal({
+    expect(
+      f.calls.map(
+        c => `${c.method} ${c.url.pathname.split('/').slice(-2).join('/')}`
+      )
+    ).to.eql([
+      'PATCH pullrequests/9',
+      'GET pullrequests/9',
+      'GET 9/labels',
+      'POST svc/pullrequests',
+      'PATCH pullrequests/13',
+    ]);
+    expect(f.calls[3].body).to.deep.equal({
       sourceRefName: 'refs/heads/release-please--branches--main',
       targetRefName: 'refs/heads/main',
       title: 't',
       description: 'd',
       isDraft: false,
       labels: [{name: 'autorelease: pending'}],
-      completionOptions: {mergeStrategy: 'squash'},
     });
   });
 
@@ -537,6 +556,7 @@ describe('AzureDevOpsApi pull requests', () => {
   it('createPullRequest sends refs/heads prefixed refs and labels', async () => {
     const f = fakeFetch([
       {method: 'POST', path: /\/pullrequests$/, body: rawPr(12)},
+      {method: 'PATCH', path: /\/pullrequests\/12$/, body: rawPr(12)},
     ]);
     const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
     const pr = await api.createPullRequest({
@@ -555,6 +575,10 @@ describe('AzureDevOpsApi pull requests', () => {
       description: 'D',
       isDraft: true,
       labels: [{name: 'autorelease: pending'}],
+    });
+    // ADO ignores completionOptions on create; it has to be a follow-up PATCH.
+    expect(f.calls[1].method).to.equal('PATCH');
+    expect(f.calls[1].body).to.deep.equal({
       completionOptions: {mergeStrategy: 'squash'},
     });
   });
