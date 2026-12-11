@@ -123,7 +123,9 @@ export class LocalGitRepository {
   ): Promise<void> {
     // Run from the process cwd: the target dir may not exist yet.
     const args = ['clone', ...depthArgs, '--', url, dir];
-    (options.logger ?? defaultLogger).debug(`Executing: git ${args.join(' ')}`);
+    (options.logger ?? defaultLogger).debug(
+      redactUrlCredentials(`Executing: git ${args.join(' ')}`)
+    );
     await runGit(args, {cwd: process.cwd(), env: options.env});
   }
 
@@ -132,7 +134,7 @@ export class LocalGitRepository {
    * over `process.env` on every call, followed by any per-call env.
    */
   async git(args: string[], options?: GitOptions): Promise<string> {
-    this.logger.trace(`Executing: git ${args.join(' ')}`);
+    this.logger.trace(redactUrlCredentials(`Executing: git ${args.join(' ')}`));
     return runGit(args, {
       cwd: this.cloneDir,
       env: {...this.env, ...options?.env},
@@ -163,7 +165,9 @@ export class LocalGitRepository {
 
       child.on('close', code => {
         if (code !== 0) {
-          reject(new Error(`Command failed ${code}: ${stderr}`));
+          reject(
+            new Error(redactUrlCredentials(`Command failed ${code}: ${stderr}`))
+          );
         } else {
           resolve();
         }
@@ -393,7 +397,13 @@ function runGit(
     child.on('error', reject);
     child.on('close', code => {
       if (code !== 0) {
-        reject(new Error(`Command failed ${code}: git ${args[0]}: ${stderr}`));
+        reject(
+          new Error(
+            redactUrlCredentials(
+              `Command failed ${code}: git ${args[0]}: ${stderr}`
+            )
+          )
+        );
       } else {
         resolve(Buffer.concat(stdout).toString());
       }
@@ -416,6 +426,14 @@ function stripPrefix(paths: string[], normalizedPrefix: string): string[] {
       return p;
     })
     .filter(p => p !== '');
+}
+
+/**
+ * Replace `scheme://user:pass@` / `scheme://user@` userinfo with
+ * `scheme://***@` so credentials never reach logs or error messages.
+ */
+export function redactUrlCredentials(text: string): string {
+  return text.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s@]+@/g, '$1***@');
 }
 
 export function globToRegex(glob: string): RegExp {
