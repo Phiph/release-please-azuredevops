@@ -12,16 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import * as fs from 'fs';
-import * as path from 'path';
-import * as os from 'os';
-import * as child_process from 'child_process';
-import * as util from 'util';
-import * as readline from 'readline';
 import {createPullRequest as suggesterCreatePullRequest} from './util/code-suggester';
-
-const execFile = util.promisify(child_process.execFile);
-const mkdtemp = fs.promises.mkdtemp;
 
 import {
   Scm,
@@ -37,7 +28,6 @@ import {
 } from './scm';
 import {FileNotFoundError} from './errors';
 import {Repository} from './repository';
-import {ROOT_PROJECT_PATH} from './manifest';
 import {Commit} from './commit';
 import {PullRequest} from './pull-request';
 import {ReleasePullRequest} from './release-pull-request';
@@ -55,6 +45,7 @@ import {
 } from './github-api';
 import {Logger} from './util/code-suggester/types';
 import {logger as defaultLogger} from './util/logger';
+import {LocalGitRepository} from './local-git-repository';
 
 export interface LocalGitHubCreateOptions extends GitHubCreateOptions {
   cloneDepth?: number;
@@ -67,7 +58,7 @@ export interface LocalGitHubCreateOptions extends GitHubCreateOptions {
  */
 export class LocalGitHub implements Scm {
   readonly repository: Repository;
-  private cloneDir: string;
+  private git: LocalGitRepository;
   private gitHubApi: GitHubApi;
   private logger: Logger;
 
@@ -79,73 +70,23 @@ export class LocalGitHub implements Scm {
   ) {
     this.repository = repository;
     this.gitHubApi = gitHubApi;
-    this.cloneDir = cloneDir;
     this.logger = options?.logger ?? defaultLogger;
+    this.git = new LocalGitRepository(cloneDir, {logger: this.logger});
   }
 
   static async create(options: LocalGitHubCreateOptions): Promise<LocalGitHub> {
     const gitHubApi = await GitHubApi.create(options);
     const logger = options.logger ?? defaultLogger;
 
-    let repoDir: string;
-    if (options.localRepoPath) {
-      repoDir = options.localRepoPath;
-      let isGitRepo = false;
-      try {
-        await execFile('git', ['rev-parse', '--is-inside-work-tree'], {
-          cwd: repoDir,
-        });
-        isGitRepo = true;
-      } catch (err) {
-        isGitRepo = false;
-      }
+    const git = await LocalGitRepository.clone({
+      url: `https://github.com/${gitHubApi.repository.owner}/${gitHubApi.repository.repo}.git`,
+      defaultBranch: gitHubApi.repository.defaultBranch,
+      localRepoPath: options.localRepoPath,
+      cloneDepth: options.cloneDepth,
+      logger,
+    });
 
-      if (!isGitRepo) {
-        logger.info(
-          `Path ${repoDir} is not a git clone. Cloning repository...`
-        );
-        const url = `https://github.com/${gitHubApi.repository.owner}/${gitHubApi.repository.repo}.git`;
-        const args = ['clone', '--', url, repoDir];
-        if (options.cloneDepth) {
-          args.splice(1, 0, '--depth', options.cloneDepth.toString());
-        }
-        logger.debug(`Executing: git ${args.join(' ')}`);
-        await execFile('git', args);
-      } else {
-        logger.info(`Using existing local repository at ${repoDir}...`);
-      }
-
-      const branch = gitHubApi.repository.defaultBranch;
-      const fetchArgs = ['fetch', 'origin'];
-      if (options.cloneDepth) {
-        fetchArgs.push('--depth', options.cloneDepth.toString());
-      }
-      logger.debug(`Executing: git ${fetchArgs.join(' ')}`);
-      await execFile('git', fetchArgs, {cwd: repoDir});
-
-      logger.debug(`Executing: git checkout ${branch}`);
-      await execFile('git', ['checkout', branch], {cwd: repoDir});
-
-      logger.debug(`Executing: git reset --hard origin/${branch}`);
-      await execFile('git', ['reset', '--hard', `origin/${branch}`], {
-        cwd: repoDir,
-      });
-    } else {
-      const tempDir = await mkdtemp(path.join(os.tmpdir(), 'release-please-'));
-      logger.info(`Cloning repository to ${tempDir}...`);
-      const url = `https://github.com/${gitHubApi.repository.owner}/${gitHubApi.repository.repo}.git`;
-
-      const args = ['clone', '--', url, tempDir];
-      if (options.cloneDepth) {
-        args.splice(1, 0, '--depth', options.cloneDepth.toString());
-      }
-
-      logger.debug(`Executing: git ${args.join(' ')}`);
-      await execFile('git', args);
-      repoDir = tempDir;
-    }
-
-    return new LocalGitHub(gitHubApi.repository, gitHubApi, repoDir, {
+    return new LocalGitHub(gitHubApi.repository, gitHubApi, git.cloneDir, {
       logger: options.logger,
     });
   }
@@ -164,55 +105,6 @@ export class LocalGitHub implements Scm {
     );
   }
 
-  private async execGitStream(
-    args: string[],
-    callback: (line: string) => void
-  ): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const child = child_process.spawn('git', args, {cwd: this.cloneDir});
-      let stderr = '';
-      child.stderr.on('data', data => {
-        stderr += data;
-      });
-
-      const rl = readline.createInterface({
-        input: child.stdout,
-        crlfDelay: Infinity,
-      });
-
-      rl.on('line', callback);
-
-      child.on('close', code => {
-        if (code !== 0) {
-          reject(new Error(`Command failed ${code}: ${stderr}`));
-        } else {
-          resolve();
-        }
-      });
-    });
-  }
-
-  private async ensureRef(ref: string): Promise<string> {
-    try {
-      await execFile('git', ['rev-parse', '--verify', ref], {
-        cwd: this.cloneDir,
-      });
-      return ref;
-    } catch (err) {
-      this.logger.debug(
-        `Ref ${ref} not found locally, trying to fetch from origin...`
-      );
-      try {
-        await execFile('git', ['fetch', 'origin', '--', ref], {
-          cwd: this.cloneDir,
-        });
-        return 'FETCH_HEAD';
-      } catch (fetchErr) {
-        throw err; // Throw original error if fetch fails
-      }
-    }
-  }
-
   /**
    * Fetch the contents of a file
    *
@@ -226,33 +118,7 @@ export class LocalGitHub implements Scm {
     path: string,
     branch: string
   ): Promise<GitHubFileContents> {
-    this.logger.debug(
-      `Fetching file contents for file ${path} on branch ${branch}`
-    );
-
-    const ref = await this.ensureRef(branch);
-    const lsTreeResult = await execFile('git', ['ls-tree', ref, path], {
-      cwd: this.cloneDir,
-    });
-
-    if (!lsTreeResult.stdout.trim()) {
-      throw new FileNotFoundError(path);
-    }
-
-    const [info] = lsTreeResult.stdout.split('\t');
-    const [mode, , sha] = info.split(' ');
-
-    const {stdout} = await execFile('git', ['show', `${ref}:${path}`], {
-      cwd: this.cloneDir,
-      maxBuffer: 100 * 1024 * 1024,
-    });
-
-    return {
-      content: Buffer.from(stdout).toString('base64'),
-      parsedContent: stdout,
-      sha,
-      mode,
-    };
+    return this.git.getFileContentsOnBranch(path, branch);
   }
 
   async getFileJson<T>(path: string, branch: string): Promise<T> {
@@ -298,46 +164,7 @@ export class LocalGitHub implements Scm {
     ref: string,
     prefix?: string
   ): Promise<string[]> {
-    this.logger.debug(
-      `Looking in local clone for file ${filename} with ref ${ref} and prefix '${prefix}'`
-    );
-
-    let normalizedPrefix = prefix
-      ? prefix.replace(/^[/\\]/, '').replace(/[/\\]$/, '')
-      : '';
-    if (normalizedPrefix === ROOT_PROJECT_PATH) {
-      normalizedPrefix = '';
-    }
-
-    const treePath = normalizedPrefix ? `${normalizedPrefix}/` : '.';
-
-    const resolvedRef = await this.ensureRef(ref);
-    this.logger.trace(
-      `Executing stream: git ls-tree -r --name-only ${resolvedRef} ${treePath}`
-    );
-    const matchedPaths: string[] = [];
-    await this.execGitStream(
-      ['ls-tree', '-r', '--name-only', resolvedRef, treePath],
-      line => {
-        const trimmed = line.trim();
-        if (trimmed && path.posix.basename(trimmed) === filename) {
-          matchedPaths.push(trimmed);
-        }
-      }
-    );
-
-    if (normalizedPrefix) {
-      return matchedPaths
-        .map(p => {
-          if (p === normalizedPrefix) return '';
-          if (p.startsWith(`${normalizedPrefix}/`)) {
-            return p.slice(normalizedPrefix.length + 1);
-          }
-          return p;
-        })
-        .filter(p => p !== '');
-    }
-    return matchedPaths;
+    return this.git.findFilesByFilenameAndRef(filename, ref, prefix);
   }
 
   /**
@@ -375,55 +202,7 @@ export class LocalGitHub implements Scm {
     ref: string,
     prefix?: string
   ): Promise<string[]> {
-    this.logger.debug(
-      `Looking in local clone for file matching glob ${glob} with ref ${ref} and prefix '${prefix}'`
-    );
-
-    let normalizedPrefix = prefix
-      ? prefix.replace(/^[/\\]/, '').replace(/[/\\]$/, '')
-      : '';
-    if (normalizedPrefix === ROOT_PROJECT_PATH) {
-      normalizedPrefix = '';
-    }
-
-    const treePath = normalizedPrefix ? `${normalizedPrefix}/` : '.';
-
-    const resolvedRef = await this.ensureRef(ref);
-    const files: string[] = [];
-    const dirs = new Set<string>();
-    await this.execGitStream(
-      ['ls-tree', '-r', '--name-only', resolvedRef, treePath],
-      line => {
-        const trimmed = line.trim();
-        if (trimmed) {
-          files.push(trimmed);
-          let dir = path.posix.dirname(trimmed);
-          while (dir !== '.' && dir !== '/') {
-            dirs.add(dir);
-            dir = path.posix.dirname(dir);
-          }
-        }
-      }
-    );
-
-    const allPaths = [...files, ...dirs];
-
-    // Make paths relative to prefix if provided
-    let relativePaths = allPaths;
-    if (normalizedPrefix) {
-      relativePaths = allPaths
-        .map(p => {
-          if (p === normalizedPrefix) return '';
-          if (p.startsWith(`${normalizedPrefix}/`)) {
-            return p.slice(normalizedPrefix.length + 1);
-          }
-          return p;
-        })
-        .filter(p => p !== '');
-    }
-
-    const regex = globToRegex(glob);
-    return relativePaths.filter(p => regex.test(p));
+    return this.git.findFilesByGlobAndRef(glob, ref, prefix);
   }
 
   /**
@@ -469,43 +248,7 @@ export class LocalGitHub implements Scm {
     ref: string,
     prefix?: string
   ): Promise<string[]> {
-    this.logger.debug(
-      `Looking in local clone for file matching extension ${extension} with ref ${ref} and prefix '${prefix}'`
-    );
-
-    let normalizedPrefix = prefix
-      ? prefix.replace(/^[/\\]/, '').replace(/[/\\]$/, '')
-      : '';
-    if (normalizedPrefix === ROOT_PROJECT_PATH) {
-      normalizedPrefix = '';
-    }
-
-    const treePath = normalizedPrefix ? `${normalizedPrefix}/` : '.';
-
-    const resolvedRef = await this.ensureRef(ref);
-    const matchedPaths: string[] = [];
-    await this.execGitStream(
-      ['ls-tree', '-r', '--name-only', resolvedRef, treePath],
-      line => {
-        const trimmed = line.trim();
-        if (trimmed && trimmed.endsWith(`.${extension}`)) {
-          matchedPaths.push(trimmed);
-        }
-      }
-    );
-
-    if (normalizedPrefix) {
-      return matchedPaths
-        .map(p => {
-          if (p === normalizedPrefix) return '';
-          if (p.startsWith(`${normalizedPrefix}/`)) {
-            return p.slice(normalizedPrefix.length + 1);
-          }
-          return p;
-        })
-        .filter(p => p !== '');
-    }
-    return matchedPaths;
+    return this.git.findFilesByExtensionAndRef(extension, ref, prefix);
   }
 
   /**
@@ -561,56 +304,16 @@ export class LocalGitHub implements Scm {
 
     const backfillFiles = options?.backfillFiles ?? true;
 
-    let format = '---COMMIT_START---%n%H%n%B';
-    if (backfillFiles) {
-      format += '%n---FILES_START---';
-    }
-
-    const ref = await this.ensureRef(targetBranch);
-    const args = ['log', ref, `--pretty=format:${format}`];
-    if (backfillFiles) {
-      args.push('--name-only');
-    }
-    if (options?.maxResults) {
-      args.push('-n', options.maxResults.toString());
-    }
-
-    const {stdout} = await execFile('git', args, {
-      cwd: this.cloneDir,
-      maxBuffer: 100 * 1024 * 1024,
-    });
-
-    const blocks = stdout.split('---COMMIT_START---\n');
-    for (const block of blocks) {
-      if (!block.trim()) continue;
-
-      let commitInfo = block;
-      let files: string[] = [];
-
-      if (backfillFiles) {
-        const parts = block.split('\n---FILES_START---\n');
-        commitInfo = parts[0];
-        if (parts[1]) {
-          files = parts[1]
-            .split('\n')
-            .map((f: string) => f.trim())
-            .filter((f: string) => f);
-        }
-      }
-
-      const lines = commitInfo.split('\n');
-      const sha = lines[0].trim();
-      const message = lines.slice(1).join('\n').trim();
-
-      if (!sha) continue;
-
+    for await (const {sha, subject, message, files} of this.git.log(
+      targetBranch,
+      {maxResults: options?.maxResults, includeFiles: backfillFiles}
+    )) {
       const commit: Commit = {
         sha,
         message,
         files: backfillFiles ? files : undefined,
       };
 
-      const subject = lines[1] ? lines[1].trim() : '';
       let prNumber: number | undefined;
       let headBranchName = '';
 
@@ -631,7 +334,7 @@ export class LocalGitHub implements Scm {
           title: subject.replace(/\s\(#(\d+)\)$/, ''),
           body: message,
           labels: [],
-          files: backfillFiles ? files : [],
+          files: backfillFiles ? files ?? [] : [],
           baseBranchName: targetBranch,
           headBranchName,
         };
@@ -694,30 +397,7 @@ export class LocalGitHub implements Scm {
   async *tagIterator(
     options?: ScmTagIteratorOptions
   ): AsyncGenerator<ScmTag, void, void> {
-    const {stdout} = await execFile(
-      'git',
-      [
-        'for-each-ref',
-        '--sort=-version:refname',
-        'refs/tags',
-        '--format=%(refname:short)|%(objectname)|%(*objectname)',
-      ],
-      {cwd: this.cloneDir}
-    );
-
-    const maxResults = options?.maxResults || Number.MAX_SAFE_INTEGER;
-    let results = 0;
-
-    for (const line of stdout.split('\n')) {
-      if (!line) continue;
-      const [name, objectSha, commitSha] = line.split('|');
-      const sha = commitSha || objectSha;
-      if (sha) {
-        yield {name, sha};
-        results++;
-        if (results >= maxResults) break;
-      }
-    }
+    yield* this.git.tags(options);
   }
 
   /**
@@ -962,35 +642,4 @@ export class LocalGitHub implements Scm {
     }
     return changes;
   }
-}
-
-function globToRegex(glob: string): RegExp {
-  let reg = '';
-  let i = 0;
-  while (i < glob.length) {
-    const c = glob[i];
-    if (c === '*') {
-      if (i + 1 < glob.length && glob[i + 1] === '*') {
-        if (i + 2 < glob.length && glob[i + 2] === '/') {
-          reg += '(?:.*\\/)?';
-          i += 2;
-        } else {
-          reg += '.*';
-          i++;
-        }
-      } else {
-        reg += '[^/]*';
-      }
-    } else if (c === '?') {
-      reg += '[^/]';
-    } else if (
-      ['.', '+', '^', '$', '{', '}', '(', ')', '|', '[', ']', '\\'].includes(c)
-    ) {
-      reg += '\\' + c;
-    } else {
-      reg += c;
-    }
-    i++;
-  }
-  return new RegExp(`^${reg}$`);
 }

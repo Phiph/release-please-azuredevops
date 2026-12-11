@@ -1,0 +1,31 @@
+# PR validation: dry-run release-please so a broken release-please-config.json
+# or manifest fails the PR instead of the next main build. Add this pipeline
+# as a build validation branch policy on main (Azure Repos ignores `pr:`).
+trigger: none
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+    persistCredentials: true # --local-path reuses the checkout's auth for git fetch
+    fetchDepth: 0
+    fetchTags: true
+  - task: UseNode@1
+    inputs:
+      version: '22.x'
+  - script: npm install -g @phiph/release-please-ado@17.12.0-ado.4
+    displayName: Install release-please
+  # Dry-run against the PR's source branch, so the PR's own config is read.
+  # (--local-path resets the checkout to origin/<target-branch>; the default
+  # target is main, which would validate main's config instead.) Changes nothing.
+  - bash: |
+      branch="${SYSTEM_PULLREQUEST_SOURCEBRANCH:-$BUILD_SOURCEBRANCH}"
+      release-please release-pr --dry-run \
+        --provider azure-devops \
+        --repo-url "$(Build.Repository.Uri)" \
+        --local-path "$(Build.SourcesDirectory)" \
+        --target-branch "${branch#refs/heads/}"
+    displayName: Dry-run release-pr against this branch
+    env:
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)

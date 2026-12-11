@@ -1,0 +1,50 @@
+# Publishes this fork (@phiph/release-please-ado) to an Azure Artifacts npm feed.
+#
+# Required pipeline variable (Pipelines > Edit > Variables):
+#   ARTIFACTS_FEED_URL  npm registry URL of the feed, ending in a slash, e.g.
+#                       https://pkgs.dev.azure.com/<org>/<project>/_packaging/<feed>/npm/registry/
+#                       (omit "<project>/" for an org-scoped feed)
+#
+# The build identity needs the Feed Publisher (Contributor) role on the feed.
+#
+# Trigger: tags matching v* only. release-please tags the fork itself (the
+# repo's own release-please-config.json), so merging a release PR pushes the
+# v* tag and publishes it here. That dogfoods the Azure DevOps provider.
+
+trigger:
+  branches:
+    exclude: ['*']
+  tags:
+    include: ['v*']
+
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - task: UseNode@1
+    inputs:
+      version: '22.x'
+
+  - script: npm ci
+    displayName: Install dependencies
+
+  - script: npm run compile
+    displayName: Compile
+
+  - script: npm test
+    displayName: Test
+
+  # Registry comes from the pipeline variable, never a committed URL.
+  - script: |
+      printf 'registry=%s\nalways-auth=true\n' "$(ARTIFACTS_FEED_URL)" > .npmrc
+    displayName: Write .npmrc
+
+  # Appends the feed credentials to .npmrc.
+  - task: npmAuthenticate@0
+    inputs:
+      workingFile: .npmrc
+
+  - script: npm publish
+    displayName: Publish to Azure Artifacts

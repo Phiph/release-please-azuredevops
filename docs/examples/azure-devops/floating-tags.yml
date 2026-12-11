@@ -1,0 +1,25 @@
+# Floating major/minor git tags (v1, v1.2) that follow the latest release.
+# Handy for pipeline-template repos consumed with
+#   resources.repositories[].ref: refs/tags/v1
+# Mirrors the action's "creating major and minor tags" example.
+trigger:
+  branches:
+    include: [main]
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+jobs:
+  - job: release_please
+    steps:
+      - template: templates/release-please.yml
+
+      # Same job: the checkout already has persistCredentials.
+      - script: |
+          set -e
+          git tag -fa "v$(release.major)" -m "v$(release.major)" "$(release.tag_name)^{commit}"
+          git tag -fa "v$(release.major).$(release.minor)" -m "v$(release.major).$(release.minor)" "$(release.tag_name)^{commit}"
+          git push --force origin "v$(release.major)" "v$(release.major).$(release.minor)"
+        displayName: Move floating tags
+        condition: eq(variables['release.release_created'], 'true')

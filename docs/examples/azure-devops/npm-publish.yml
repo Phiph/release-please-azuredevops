@@ -1,0 +1,39 @@
+# Single package: publish to npm (or an Azure Artifacts feed) in the same
+# pipeline when a release is created. Mirrors the action's
+# `if: ${{ steps.release.outputs.release_created }}` example.
+trigger:
+  branches:
+    include: [main]
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  - stage: release_please
+    jobs:
+      - job: release_please
+        steps:
+          - template: templates/release-please.yml
+
+  - stage: publish
+    dependsOn: release_please
+    condition: eq(stageDependencies.release_please.release_please.outputs['release.release_created'], 'true')
+    variables:
+      tag: $[ stageDependencies.release_please.release_please.outputs['release.tag_name'] ]
+    jobs:
+      - job: publish
+        steps:
+          - checkout: self
+            fetchTags: true
+          - script: git checkout "$(tag)" # build exactly what was tagged
+          - task: UseNode@1
+            inputs:
+              version: '22.x'
+          # Azure Artifacts: point .npmrc at the feed and authenticate.
+          # For public npm, drop this and add an npmrc with an NPM_TOKEN secret.
+          - task: npmAuthenticate@0
+            inputs:
+              workingFile: .npmrc
+          - script: npm ci && npm test && npm publish
+            displayName: Publish $(tag)

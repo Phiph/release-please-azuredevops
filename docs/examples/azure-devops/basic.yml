@@ -1,0 +1,12 @@
+# Basic: open/update the release PR on every push to main, and tag it when
+# it merges. Equivalent to the release-please-action quick start.
+trigger:
+  branches:
+    include: [main]
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - template: templates/release-please.yml

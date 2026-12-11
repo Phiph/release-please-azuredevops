@@ -79,6 +79,11 @@ export interface ScmTag {
 
 export interface Scm {
   readonly repository: Repository;
+  /**
+   * Maximum pull request body size supported by this provider. Defaults to
+   * 65536 (GitHub's limit) when unset.
+   */
+  readonly maxPullRequestBodySize?: number;
 
   getFileContents(path: string): Promise<GitHubFileContents>;
   getFileContentsOnBranch(

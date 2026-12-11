@@ -1,0 +1,99 @@
+# Reusable steps: tag merged release PRs, then open/update the release PR.
+#
+# Sets output variables on the step named `release` (the Azure DevOps
+# equivalent of release-please-action's outputs):
+#
+#   releases_created        true/false
+#   tags                    space-separated tags created by this run
+#   release_created, tag_name, version, major, minor, patch
+#                           for a root package (tag `v1.2.3`)
+#   <component>_release_created, <component>_tag_name, <component>_version,
+#   <component>_major, <component>_minor, <component>_patch
+#                           per component (tag `<component>-v1.2.3`);
+#                           non-alphanumerics in the component become `_`
+#
+# Read them from a later job:   dependencies.<job>.outputs['release.releases_created']
+# or a later stage:             stageDependencies.<stage>.<job>.outputs['release.releases_created']
+#
+# Usage:
+#   steps:
+#     - template: templates/release-please.yml
+#       parameters:
+#         version: 17.12.0-ado.4
+
+parameters:
+  - name: version # @phiph/release-please-ado version to install
+    type: string
+    default: 17.12.0-ado.4
+  - name: configFile
+    type: string
+    default: release-please-config.json
+  - name: manifestFile
+    type: string
+    default: .release-please-manifest.json
+  - name: releasePr # set false to only tag (e.g. a hotfix branch you release by hand)
+    type: boolean
+    default: true
+
+steps:
+  - checkout: self
+    persistCredentials: true # release-please pushes with the job's token
+    fetchDepth: 0
+    fetchTags: true
+
+  - task: UseNode@1
+    inputs:
+      version: '22.x'
+
+  # Install before release-please runs: it resets the checkout.
+  - script: npm install -g @phiph/release-please-ado@${{ parameters.version }}
+    displayName: Install release-please
+
+  - script: git tag -l | sort > "$(Agent.TempDirectory)/tags-before.txt"
+    displayName: Record existing tags
+
+  - script: >
+      release-please release
+      --provider azure-devops
+      --repo-url $(Build.Repository.Uri)
+      --local-path $(Build.SourcesDirectory)
+      --config-file ${{ parameters.configFile }}
+      --manifest-file ${{ parameters.manifestFile }}
+    displayName: Tag merged release PRs
+    env:
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+  - bash: |
+      set -euo pipefail
+      git tag -l | sort > "$(Agent.TempDirectory)/tags-after.txt"
+      created=$(comm -13 "$(Agent.TempDirectory)/tags-before.txt" "$(Agent.TempDirectory)/tags-after.txt" | xargs)
+      out() { echo "##vso[task.setvariable variable=$1;isOutput=true]$2"; echo "$1=$2"; }
+      out releases_created "$([ -n "$created" ] && echo true || echo false)"
+      out tags "$created"
+      for tag in $created; do
+        if [[ "$tag" =~ ^((.+)-)?v?([0-9]+)\.([0-9]+)\.([0-9]+)(.*)$ ]]; then
+          component="${BASH_REMATCH[2]}"
+          prefix=""
+          [ -n "$component" ] && prefix="$(printf '%s' "$component" | tr -c 'A-Za-z0-9' '_' | sed 's/^_*//; s/_*$//')_"
+          out "${prefix}release_created" true
+          out "${prefix}tag_name" "$tag"
+          out "${prefix}version" "${BASH_REMATCH[3]}.${BASH_REMATCH[4]}.${BASH_REMATCH[5]}${BASH_REMATCH[6]}"
+          out "${prefix}major" "${BASH_REMATCH[3]}"
+          out "${prefix}minor" "${BASH_REMATCH[4]}"
+          out "${prefix}patch" "${BASH_REMATCH[5]}"
+        fi
+      done
+    name: release
+    displayName: Expose releases as output variables
+
+  - ${{ if parameters.releasePr }}:
+      - script: >
+          release-please release-pr
+          --provider azure-devops
+          --repo-url $(Build.Repository.Uri)
+          --local-path $(Build.SourcesDirectory)
+          --config-file ${{ parameters.configFile }}
+          --manifest-file ${{ parameters.manifestFile }}
+        displayName: Open or update release PR
+        env:
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)

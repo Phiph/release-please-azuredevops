@@ -33,6 +33,8 @@ import {Bootstrapper} from '../bootstrapper';
 import {createPatch} from 'diff';
 import {Scm} from '../scm';
 import {LocalGitHub} from '../local-github';
+import {LocalAzureDevOps} from '../azure-devops/local-azure-devops';
+import {registerAzureDevOpsChangelogNotes} from '../azure-devops/changelog-notes';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const parseGithubRepoUrl = require('parse-github-repo-url');
@@ -45,6 +47,7 @@ interface ErrorObject {
 }
 
 interface GitHubArgs {
+  provider?: 'github' | 'azure-devops';
   dryRun?: boolean;
   trace?: boolean;
   repoUrl?: string;
@@ -164,7 +167,16 @@ interface DebugConfigArgs extends GitHubArgs, ManifestArgs {}
 
 function gitHubOptions(yargs: yargs.Argv): yargs.Argv {
   return yargs
-    .option('token', {describe: 'GitHub token with repo write permissions'})
+    .option('provider', {
+      describe: 'Source control provider hosting the repository',
+      choices: ['github', 'azure-devops'],
+      default: 'github',
+    })
+    .option('token', {
+      describe:
+        'GitHub token with repo write permissions (azure-devops: PAT, ' +
+        'falls back to SYSTEM_ACCESSTOKEN)',
+    })
     .option('api-url', {
       describe: 'URL to use when making API requests',
       default: GH_API_URL,
@@ -214,6 +226,9 @@ function gitHubOptions(yargs: yargs.Argv): yargs.Argv {
       if (argv.token) argv.token = coerceOption(argv.token);
       if (argv.apiUrl) argv.apiUrl = coerceOption(argv.apiUrl);
       if (argv.graphqlUrl) argv.graphqlUrl = coerceOption(argv.graphqlUrl);
+      if (argv.provider === 'azure-devops' && !argv.token) {
+        argv.token = process.env.SYSTEM_ACCESSTOKEN;
+      }
     });
 }
 
@@ -570,6 +585,7 @@ const createReleasePullRequestCommand: yargs.CommandModule<
 
 const createReleaseCommand: yargs.CommandModule<{}, CreateReleaseArgs> = {
   command: 'github-release',
+  aliases: ['release'],
   describe: 'create a GitHub release from a release PR',
   builder(yargs) {
     return releaseOptions(
@@ -838,6 +854,24 @@ const debugConfigCommand: yargs.CommandModule<{}, DebugConfigArgs> = {
 };
 
 async function buildGitHub(argv: GitHubArgs): Promise<Scm> {
+  if (argv.provider === 'azure-devops') {
+    if (!argv.repoUrl) {
+      throw new Error('--repo-url is required when --provider azure-devops');
+    }
+    if (!argv.token) {
+      throw new Error(
+        '--token (or SYSTEM_ACCESSTOKEN) is required when --provider azure-devops'
+      );
+    }
+    registerAzureDevOpsChangelogNotes();
+    return LocalAzureDevOps.create({
+      repoUrl: argv.repoUrl,
+      token: argv.token,
+      defaultBranch: argv.targetBranch || argv.defaultBranch,
+      localRepoPath: argv.localPath,
+      cloneDepth: argv.localCloneDepth,
+    });
+  }
   const [owner, repo] = parseGithubRepoUrl(argv.repoUrl);
   if (argv.local) {
     const localGitHub = await LocalGitHub.create({
