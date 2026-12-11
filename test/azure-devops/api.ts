@@ -505,27 +505,83 @@ describe('AzureDevOpsApi pull requests', () => {
     );
   });
 
-  it('removeLabels encodes names and ignores 404', async () => {
+  it('removeLabels deletes by label id, never by name', async () => {
     const f = fakeFetch([
       {
-        method: 'DELETE',
-        path: /\/labels\/autorelease%3A%20pending$/,
-        status: 404,
-        body: {message: 'nope'},
+        method: 'GET',
+        path: /\/pullRequests\/5\/labels$/,
+        body: {
+          value: [
+            {id: 'aaa-1', name: 'autorelease: pending'},
+            {id: 'bbb-2', name: 'other'},
+          ],
+        },
       },
-      {method: 'DELETE', path: /\/labels\/other$/, status: 204},
+      {
+        method: 'DELETE',
+        path: /\/pullRequests\/5\/labels\/aaa-1$/,
+        status: 204,
+      },
     ]);
     const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
-    await api.removeLabels(5, ['autorelease: pending', 'other']);
-    expect(f.calls).to.have.length(2);
-    expect(f.calls[0].url.searchParams.get('api-version')).to.equal(
-      '7.1-preview.1'
-    );
+    await api.removeLabels(5, ['autorelease: pending']);
+    const deletes = f.calls.filter(c => c.method === 'DELETE');
+    expect(deletes.map(c => c.url.pathname)).to.eql([
+      '/acme/Platform/_apis/git/repositories/svc/pullRequests/5/labels/aaa-1',
+    ]);
+    for (const c of f.calls) {
+      expect(c.url.searchParams.get('api-version')).to.equal('7.1-preview.1');
+    }
+  });
+
+  it('removeLabels skips labels not on the PR', async () => {
+    const f = fakeFetch([
+      {
+        method: 'GET',
+        path: /\/pullRequests\/5\/labels$/,
+        body: {value: [{id: 'bbb-2', name: 'other'}]},
+      },
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    await api.removeLabels(5, ['autorelease: pending']);
+    expect(f.calls.map(c => c.method)).to.eql(['GET']);
+  });
+
+  it('removeLabels matches names case-insensitively', async () => {
+    const f = fakeFetch([
+      {
+        method: 'GET',
+        path: /\/pullRequests\/5\/labels$/,
+        body: {value: [{id: 'aaa-1', name: 'Autorelease: Pending'}]},
+      },
+      {method: 'DELETE', path: /\/labels\/aaa-1$/, status: 204},
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    await api.removeLabels(5, ['autorelease: pending']);
+    expect(f.calls.map(c => c.method)).to.eql(['GET', 'DELETE']);
+  });
+
+  it('removeLabels ignores a 404 on delete (already removed)', async () => {
+    const f = fakeFetch([
+      {
+        method: 'GET',
+        path: /\/pullRequests\/5\/labels$/,
+        body: {value: [{id: 'aaa-1', name: 'x'}]},
+      },
+      {method: 'DELETE', path: /\/labels\/aaa-1$/, status: 404, body: {}},
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    await api.removeLabels(5, ['x']);
   });
 
   it('removeLabels rethrows non-404 errors', async () => {
     const f = fakeFetch([
-      {method: 'DELETE', path: /\/labels\/x$/, status: 403, body: {}},
+      {
+        method: 'GET',
+        path: /\/pullRequests\/5\/labels$/,
+        body: {value: [{id: 'aaa-1', name: 'x'}]},
+      },
+      {method: 'DELETE', path: /\/labels\/aaa-1$/, status: 403, body: {}},
     ]);
     const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
     try {

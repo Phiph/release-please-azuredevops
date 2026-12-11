@@ -306,12 +306,22 @@ describe('LocalAzureDevOps', () => {
     const {scm, f} = build([
       {method: 'POST', path: /\/pullRequests\/5\/threads$/, body: {id: 1}},
       {method: 'POST', path: /\/pullRequests\/5\/labels$/, body: {}},
-      {method: 'DELETE', path: /\/pullRequests\/5\/labels\/.+$/, body: {}},
+      {
+        method: 'GET',
+        path: /\/pullRequests\/5\/labels$/,
+        body: {value: [{id: 'id-x', name: 'x'}]},
+      },
+      {method: 'DELETE', path: /\/pullRequests\/5\/labels\/id-x$/, body: {}},
     ]);
     await scm.commentOnIssue('hello', 5);
     await scm.addIssueLabels(['x'], 5);
     await scm.removeIssueLabels(['x'], 5);
-    expect(f.calls.map(c => c.method)).to.eql(['POST', 'POST', 'DELETE']);
+    expect(f.calls.map(c => c.method)).to.eql([
+      'POST',
+      'POST',
+      'GET',
+      'DELETE',
+    ]);
     expect(JSON.stringify(f.calls[0].body)).to.contain('hello');
   });
 

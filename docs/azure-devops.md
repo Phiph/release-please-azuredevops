@@ -32,7 +32,7 @@ steps:
       version: '22.x'
 
   # Install once, up front (see notes). Pin the version you've tested.
-  - script: npm install -g @phiph/release-please-ado@17.12.0-ado.1
+  - script: npm install -g @phiph/release-please-ado@17.12.0-ado.2
     displayName: Install release-please
 
   - script: >

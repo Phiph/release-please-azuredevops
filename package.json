@@ -1,6 +1,6 @@
 {
   "name": "@phiph/release-please-ado",
-  "version": "17.12.0-ado.1",
+  "version": "17.12.0-ado.2",
   "description": "release-please with an Azure DevOps provider (fork of googleapis/release-please)",
   "main": "./build/src/index.js",
   "bin": {

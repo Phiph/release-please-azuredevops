@@ -57,6 +57,18 @@ export function fakeFetch(routes: FakeRoute[]): FakeFetch {
       }
     }
     calls.push({method, url, body, headers});
+    // Azure DevOps' front end rejects ':' anywhere in the path, even
+    // percent-encoded: "A potentially dangerous Request.Path value was
+    // detected from the client (:)."
+    if (/:|%3a/i.test(url.pathname)) {
+      return new Response(
+        JSON.stringify({
+          message:
+            'A potentially dangerous Request.Path value was detected from the client (:).',
+        }),
+        {status: 400}
+      );
+    }
     const route = routes.find(
       r => r.method.toUpperCase() === method && r.path.test(url.pathname)
     );

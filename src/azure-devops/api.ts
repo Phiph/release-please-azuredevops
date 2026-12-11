@@ -254,11 +254,20 @@ export class AzureDevOpsApi {
   }
 
   async removeLabels(id: number, labels: string[]): Promise<void> {
+    // Delete by label id: ADO rejects ':' in the request path, even
+    // percent-encoded, and release-please labels all contain one.
+    const {value: existing} = await this.request<{
+      value: {id: string; name: string}[];
+    }>('GET', `/pullRequests/${id}/labels`, {apiVersion: LABELS_API_VERSION});
     for (const name of labels) {
+      const label = existing.find(
+        l => l.name.toLowerCase() === name.toLowerCase()
+      );
+      if (!label) continue;
       try {
         await this.request(
           'DELETE',
-          `/pullRequests/${id}/labels/${encodeURIComponent(name)}`,
+          `/pullRequests/${id}/labels/${encodeURIComponent(label.id)}`,
           {apiVersion: LABELS_API_VERSION}
         );
       } catch (e) {

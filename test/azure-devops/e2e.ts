@@ -55,7 +55,7 @@ interface FakePr {
   title: string;
   description: string;
   status: 'active' | 'completed' | 'abandoned';
-  labels: {name: string}[];
+  labels: {id: string; name: string}[];
   lastMergeCommit?: {commitId: string};
 }
 
@@ -102,7 +102,10 @@ function fakeAzureDevOps(nextId: number) {
           ...input,
           pullRequestId: nextId++,
           status: 'active',
-          labels: input.labels ?? [],
+          labels: (input.labels ?? []).map((l, i) => ({
+            id: `label-c${i}`,
+            name: l.name,
+          })),
         };
         prs.set(pr.pullRequestId, pr);
         return pr;
@@ -129,10 +132,18 @@ function fakeAzureDevOps(nextId: number) {
         const pr = prs.get(prId(url))!;
         const {name} = body as {name: string};
         if (!pr.labels.some(l => l.name === name)) {
-          pr.labels.push({name});
+          pr.labels.push({
+            id: `label-${name.length}-${pr.labels.length}`,
+            name,
+          });
         }
         return {name};
       },
+    },
+    {
+      method: 'GET',
+      path: /\/pullRequests\/\d+\/labels$/,
+      body: ({url}: Req) => ({value: prs.get(prId(url))!.labels}),
     },
     {
       method: 'DELETE',
@@ -140,8 +151,8 @@ function fakeAzureDevOps(nextId: number) {
       status: 204,
       body: ({url}: Req) => {
         const pr = prs.get(prId(url))!;
-        const name = decodeURIComponent(url.pathname.split('/')[10]);
-        pr.labels = pr.labels.filter(l => l.name !== name);
+        const labelId = decodeURIComponent(url.pathname.split('/').pop()!);
+        pr.labels = pr.labels.filter(l => l.id !== labelId);
         return undefined;
       },
     },
@@ -300,12 +311,14 @@ describe('Azure DevOps e2e', () => {
     const labelCalls = f.calls
       .filter(c => /\/pullRequests\/4\/labels/.test(c.url.pathname))
       .map(c =>
-        c.method === 'DELETE'
-          ? `DELETE ${decodeURIComponent(c.url.pathname.split('/')[10])}`
-          : `POST ${(c.body as {name: string}).name}`
+        c.method === 'POST'
+          ? `POST ${(c.body as {name: string}).name}`
+          : `${c.method} ${c.url.pathname.split('/').pop()}`
       );
+    // The pending label is removed by id (ADO rejects ':' in paths).
     expect(labelCalls).to.eql([
-      'DELETE autorelease: pending',
+      'GET labels',
+      'DELETE label-c0',
       'POST autorelease: tagged',
     ]);
     expect(pr.labels.map(l => l.name)).to.eql(['autorelease: tagged']);
