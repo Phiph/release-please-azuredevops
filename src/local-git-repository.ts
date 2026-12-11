@@ -1,0 +1,450 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import * as fs from 'fs';
+import * as path from 'path';
+import * as os from 'os';
+import * as child_process from 'child_process';
+import * as readline from 'readline';
+import {GitHubFileContents} from '@google-automations/git-file-utils';
+import {FileNotFoundError} from './errors';
+import {ROOT_PROJECT_PATH} from './manifest';
+import {ScmTag, ScmTagIteratorOptions} from './scm';
+import {Logger} from './util/code-suggester/types';
+import {logger as defaultLogger} from './util/logger';
+
+export interface LocalGitCommit {
+  sha: string;
+  subject: string;
+  message: string;
+  files?: string[];
+}
+
+export interface LocalGitCloneOptions {
+  url: string;
+  defaultBranch: string;
+  localRepoPath?: string;
+  cloneDepth?: number;
+  env?: NodeJS.ProcessEnv;
+  logger?: Logger;
+}
+
+interface GitOptions {
+  env?: NodeJS.ProcessEnv;
+  input?: string;
+}
+
+/**
+ * Provider-agnostic wrapper around a local git clone. Read operations
+ * (file contents, file search, commit log, tags) run against the clone.
+ */
+export class LocalGitRepository {
+  readonly cloneDir: string;
+  private env?: NodeJS.ProcessEnv;
+  private logger: Logger;
+
+  constructor(
+    cloneDir: string,
+    options?: {env?: NodeJS.ProcessEnv; logger?: Logger}
+  ) {
+    this.cloneDir = cloneDir;
+    this.env = options?.env;
+    this.logger = options?.logger ?? defaultLogger;
+  }
+
+  /**
+   * Clone `url` into a temp dir (or reuse/clone into `localRepoPath`) and
+   * leave the default branch checked out and up to date with origin.
+   */
+  static async clone(
+    options: LocalGitCloneOptions
+  ): Promise<LocalGitRepository> {
+    const logger = options.logger ?? defaultLogger;
+    const depthArgs = options.cloneDepth
+      ? ['--depth', options.cloneDepth.toString()]
+      : [];
+
+    if (options.localRepoPath) {
+      const repoDir = options.localRepoPath;
+      const repo = new LocalGitRepository(repoDir, options);
+      let isGitRepo = false;
+      try {
+        await repo.git(['rev-parse', '--is-inside-work-tree']);
+        isGitRepo = true;
+      } catch (err) {
+        isGitRepo = false;
+      }
+
+      if (!isGitRepo) {
+        logger.info(
+          `Path ${repoDir} is not a git clone. Cloning repository...`
+        );
+        await LocalGitRepository.runClone(
+          options.url,
+          repoDir,
+          depthArgs,
+          options
+        );
+      } else {
+        logger.info(`Using existing local repository at ${repoDir}...`);
+      }
+
+      const branch = options.defaultBranch;
+      await repo.git(['fetch', 'origin', ...depthArgs]);
+      await repo.git(['checkout', branch]);
+      await repo.git(['reset', '--hard', `origin/${branch}`]);
+      return repo;
+    }
+
+    const tempDir = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), 'release-please-')
+    );
+    logger.info(`Cloning repository to ${tempDir}...`);
+    await LocalGitRepository.runClone(options.url, tempDir, depthArgs, options);
+    return new LocalGitRepository(tempDir, options);
+  }
+
+  private static async runClone(
+    url: string,
+    dir: string,
+    depthArgs: string[],
+    options: LocalGitCloneOptions
+  ): Promise<void> {
+    // Run from the process cwd: the target dir may not exist yet.
+    const args = ['clone', ...depthArgs, '--', url, dir];
+    (options.logger ?? defaultLogger).debug(`Executing: git ${args.join(' ')}`);
+    await runGit(args, {cwd: process.cwd(), env: options.env});
+  }
+
+  /**
+   * Run a git command in the clone and return stdout. `this.env` is merged
+   * over `process.env` on every call, followed by any per-call env.
+   */
+  async git(args: string[], options?: GitOptions): Promise<string> {
+    this.logger.trace(`Executing: git ${args.join(' ')}`);
+    return runGit(args, {
+      cwd: this.cloneDir,
+      env: {...this.env, ...options?.env},
+      input: options?.input,
+    });
+  }
+
+  private async gitStream(
+    args: string[],
+    callback: (line: string) => void
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const child = child_process.spawn('git', args, {
+        cwd: this.cloneDir,
+        env: {...process.env, ...this.env},
+      });
+      let stderr = '';
+      child.stderr.on('data', data => {
+        stderr += data;
+      });
+      child.on('error', reject);
+
+      const rl = readline.createInterface({
+        input: child.stdout,
+        crlfDelay: Infinity,
+      });
+      rl.on('line', callback);
+
+      child.on('close', code => {
+        if (code !== 0) {
+          reject(new Error(`Command failed ${code}: ${stderr}`));
+        } else {
+          resolve();
+        }
+      });
+    });
+  }
+
+  /**
+   * Resolve a ref locally, fetching it from origin if it is not present.
+   * Returns the ref to use (`FETCH_HEAD` if it had to be fetched).
+   */
+  async ensureRef(ref: string): Promise<string> {
+    try {
+      await this.git(['rev-parse', '--verify', ref]);
+      return ref;
+    } catch (err) {
+      this.logger.debug(
+        `Ref ${ref} not found locally, trying to fetch from origin...`
+      );
+      try {
+        await this.git(['fetch', 'origin', '--', ref]);
+        return 'FETCH_HEAD';
+      } catch (fetchErr) {
+        throw err; // Throw original error if fetch fails
+      }
+    }
+  }
+
+  async getFileContentsOnBranch(
+    path: string,
+    ref: string
+  ): Promise<GitHubFileContents> {
+    this.logger.debug(`Fetching file contents for file ${path} on ref ${ref}`);
+
+    const resolvedRef = await this.ensureRef(ref);
+    const lsTree = await this.git(['ls-tree', resolvedRef, path]);
+    if (!lsTree.trim()) {
+      throw new FileNotFoundError(path);
+    }
+
+    const [info] = lsTree.split('\t');
+    const [mode, , sha] = info.split(' ');
+    const content = await this.git(['show', `${resolvedRef}:${path}`]);
+
+    return {
+      content: Buffer.from(content).toString('base64'),
+      parsedContent: content,
+      sha,
+      mode,
+    };
+  }
+
+  async findFilesByFilenameAndRef(
+    filename: string,
+    ref: string,
+    prefix?: string
+  ): Promise<string[]> {
+    this.logger.debug(
+      `Looking in local clone for file ${filename} with ref ${ref} and prefix '${prefix}'`
+    );
+    const {paths, normalizedPrefix} = await this.listFiles(ref, prefix);
+    return stripPrefix(
+      paths.filter(p => path.posix.basename(p) === filename),
+      normalizedPrefix
+    );
+  }
+
+  async findFilesByGlobAndRef(
+    glob: string,
+    ref: string,
+    prefix?: string
+  ): Promise<string[]> {
+    this.logger.debug(
+      `Looking in local clone for file matching glob ${glob} with ref ${ref} and prefix '${prefix}'`
+    );
+    const {paths, normalizedPrefix} = await this.listFiles(ref, prefix);
+    const dirs = new Set<string>();
+    for (const file of paths) {
+      let dir = path.posix.dirname(file);
+      while (dir !== '.' && dir !== '/') {
+        dirs.add(dir);
+        dir = path.posix.dirname(dir);
+      }
+    }
+    const regex = globToRegex(glob);
+    return stripPrefix([...paths, ...dirs], normalizedPrefix).filter(p =>
+      regex.test(p)
+    );
+  }
+
+  async findFilesByExtensionAndRef(
+    extension: string,
+    ref: string,
+    prefix?: string
+  ): Promise<string[]> {
+    this.logger.debug(
+      `Looking in local clone for file matching extension ${extension} with ref ${ref} and prefix '${prefix}'`
+    );
+    const {paths, normalizedPrefix} = await this.listFiles(ref, prefix);
+    return stripPrefix(
+      paths.filter(p => p.endsWith(`.${extension}`)),
+      normalizedPrefix
+    );
+  }
+
+  private async listFiles(
+    ref: string,
+    prefix?: string
+  ): Promise<{paths: string[]; normalizedPrefix: string}> {
+    let normalizedPrefix = prefix
+      ? prefix.replace(/^[/\\]/, '').replace(/[/\\]$/, '')
+      : '';
+    if (normalizedPrefix === ROOT_PROJECT_PATH) {
+      normalizedPrefix = '';
+    }
+    const treePath = normalizedPrefix ? `${normalizedPrefix}/` : '.';
+    const resolvedRef = await this.ensureRef(ref);
+    const paths: string[] = [];
+    await this.gitStream(
+      ['ls-tree', '-r', '--name-only', resolvedRef, treePath],
+      line => {
+        const trimmed = line.trim();
+        if (trimmed) paths.push(trimmed);
+      }
+    );
+    return {paths, normalizedPrefix};
+  }
+
+  /**
+   * Iterate commits reachable from `ref`, newest first.
+   */
+  async *log(
+    ref: string,
+    options?: {maxResults?: number; includeFiles?: boolean}
+  ): AsyncGenerator<LocalGitCommit, void, void> {
+    const includeFiles = options?.includeFiles ?? false;
+
+    let format = '---COMMIT_START---%n%H%n%B';
+    if (includeFiles) {
+      format += '%n---FILES_START---';
+    }
+
+    const resolvedRef = await this.ensureRef(ref);
+    const args = ['log', resolvedRef, `--pretty=format:${format}`];
+    if (includeFiles) {
+      args.push('--name-only');
+    }
+    if (options?.maxResults) {
+      args.push('-n', options.maxResults.toString());
+    }
+
+    const stdout = await this.git(args);
+    for (const block of stdout.split('---COMMIT_START---\n')) {
+      if (!block.trim()) continue;
+
+      let commitInfo = block;
+      let files: string[] = [];
+      if (includeFiles) {
+        const parts = block.split('\n---FILES_START---\n');
+        commitInfo = parts[0];
+        if (parts[1]) {
+          files = parts[1]
+            .split('\n')
+            .map(f => f.trim())
+            .filter(f => f);
+        }
+      }
+
+      const lines = commitInfo.split('\n');
+      const sha = lines[0].trim();
+      if (!sha) continue;
+
+      yield {
+        sha,
+        subject: lines[1] ? lines[1].trim() : '',
+        message: lines.slice(1).join('\n').trim(),
+        files: includeFiles ? files : undefined,
+      };
+    }
+  }
+
+  /**
+   * Iterate tags, highest version first. Annotated tags resolve to the
+   * commit they point at.
+   */
+  async *tags(
+    options?: ScmTagIteratorOptions
+  ): AsyncGenerator<ScmTag, void, void> {
+    const stdout = await this.git([
+      'for-each-ref',
+      '--sort=-version:refname',
+      'refs/tags',
+      '--format=%(refname:short)|%(objectname)|%(*objectname)',
+    ]);
+
+    const maxResults = options?.maxResults || Number.MAX_SAFE_INTEGER;
+    let results = 0;
+
+    for (const line of stdout.split('\n')) {
+      if (!line) continue;
+      const [name, objectSha, commitSha] = line.split('|');
+      const sha = commitSha || objectSha;
+      if (sha) {
+        yield {name, sha};
+        results++;
+        if (results >= maxResults) break;
+      }
+    }
+  }
+}
+
+function runGit(
+  args: string[],
+  options: {cwd: string; env?: NodeJS.ProcessEnv; input?: string}
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = child_process.spawn('git', args, {
+      cwd: options.cwd,
+      env: {...process.env, ...options.env},
+    });
+    const stdout: Buffer[] = [];
+    let stderr = '';
+    child.stdout.on('data', data => stdout.push(data));
+    child.stderr.on('data', data => {
+      stderr += data;
+    });
+    child.on('error', reject);
+    child.on('close', code => {
+      if (code !== 0) {
+        reject(new Error(`Command failed ${code}: git ${args[0]}: ${stderr}`));
+      } else {
+        resolve(Buffer.concat(stdout).toString());
+      }
+    });
+    child.stdin.on('error', () => {
+      // ignore EPIPE if git exits before reading input
+    });
+    child.stdin.end(options.input);
+  });
+}
+
+function stripPrefix(paths: string[], normalizedPrefix: string): string[] {
+  if (!normalizedPrefix) return paths;
+  return paths
+    .map(p => {
+      if (p === normalizedPrefix) return '';
+      if (p.startsWith(`${normalizedPrefix}/`)) {
+        return p.slice(normalizedPrefix.length + 1);
+      }
+      return p;
+    })
+    .filter(p => p !== '');
+}
+
+export function globToRegex(glob: string): RegExp {
+  let reg = '';
+  let i = 0;
+  while (i < glob.length) {
+    const c = glob[i];
+    if (c === '*') {
+      if (i + 1 < glob.length && glob[i + 1] === '*') {
+        if (i + 2 < glob.length && glob[i + 2] === '/') {
+          reg += '(?:.*\\/)?';
+          i += 2;
+        } else {
+          reg += '.*';
+          i++;
+        }
+      } else {
+        reg += '[^/]*';
+      }
+    } else if (c === '?') {
+      reg += '[^/]';
+    } else if (
+      ['.', '+', '^', '$', '{', '}', '(', ')', '|', '[', ']', '\\'].includes(c)
+    ) {
+      reg += '\\' + c;
+    } else {
+      reg += c;
+    }
+    i++;
+  }
+  return new RegExp(`^${reg}$`);
+}
