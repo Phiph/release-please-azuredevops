@@ -310,5 +310,24 @@ describe('Azure DevOps e2e', () => {
     ]);
     expect(pr.labels.map(l => l.name)).to.eql(['autorelease: tagged']);
 
+    // 4. A second release-pr pass after the release is a no-op.
+    const releaseRef = async () =>
+      git(
+        [
+          'for-each-ref',
+          '--format=%(objectname)',
+          `refs/heads/${RELEASE_BRANCH}`,
+        ],
+        fixture.originDir
+      );
+    const refBefore = await releaseRef();
+    f.calls.length = 0;
+    const again = await (
+      await manifestFor(await scmFor(f, 'clone-3'))
+    ).createPullRequests();
+    expect(again.filter(p => p !== undefined)).to.have.length(0);
+    expect([...prs.keys()]).to.eql([4]);
+    expect(f.calls.filter(c => c.method !== 'GET')).to.eql([]);
+    expect(await releaseRef()).to.equal(refBefore);
   });
 });
