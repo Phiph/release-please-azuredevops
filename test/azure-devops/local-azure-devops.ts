@@ -21,7 +21,17 @@ import {
 } from '../../src/azure-devops/local-azure-devops';
 import {AzureDevOpsApi} from '../../src/azure-devops/api';
 import {LocalGitRepository} from '../../src/local-git-repository';
-import {ConfigurationError} from '../../src/errors';
+import {ConfigurationError, DuplicateReleaseError} from '../../src/errors';
+import {FilePullRequestOverflowHandler} from '../../src/util/pull-request-overflow-handler';
+import {ReleasePullRequest} from '../../src/release-pull-request';
+import {PullRequest} from '../../src/pull-request';
+import {Update} from '../../src/update';
+import {TagName} from '../../src/util/tag-name';
+import {Version} from '../../src/version';
+import * as child_process from 'child_process';
+import * as util from 'util';
+import * as fs from 'fs';
+import * as path from 'path';
 import {parseConventionalCommits} from '../../src/commit';
 import {createGitFixture, GitFixture} from '../support/git-fixture';
 import {fakeFetch, FakeRoute} from '../support/fake-fetch';
@@ -453,5 +463,340 @@ describe('LocalAzureDevOps.create', () => {
     expect(opts.env).to.be.undefined;
     expect(opts.localRepoPath).to.equal('/some/checkout');
     expect(opts.defaultBranch).to.equal('develop');
+  });
+});
+
+describe('LocalAzureDevOps write side', () => {
+  const execFile = util.promisify(child_process.execFile);
+  let fixture: GitFixture;
+  const head = 'release-please--branches--main';
+
+  beforeEach(async () => {
+    fixture = await createGitFixture([
+      {message: 'chore: init', files: {'a.txt': 'a'}},
+    ]);
+  });
+  afterEach(async () => {
+    await fixture.cleanup();
+  });
+
+  const originGit = async (args: string[]) =>
+    (await execFile('git', args, {cwd: fixture.originDir})).stdout.trim();
+
+  const update = (path: string, suffix: string): Update =>
+    ({
+      path,
+      createIfMissing: false,
+      updater: {updateContent: (c: string | undefined) => `${c}${suffix}`},
+    } as unknown as Update);
+
+  const pr = (body = 'body'): PullRequest => ({
+    headBranchName: head,
+    baseBranchName: 'main',
+    number: 0,
+    title: 'chore(main): release 1.0.0',
+    body,
+    labels: ['autorelease: pending'],
+    files: [],
+  });
+
+  const releasePr = (
+    body: string,
+    updates: Update[] = [update('a.txt', '1')]
+  ): ReleasePullRequest =>
+    ({
+      title: {toString: () => 'chore(main): release 1.0.0'},
+      body: {toString: () => body},
+      labels: ['autorelease: pending'],
+      headRefName: head,
+      draft: false,
+      updates,
+    } as unknown as ReleasePullRequest);
+
+  const adoPr = (id: number, source = head) => ({
+    pullRequestId: id,
+    sourceRefName: `refs/heads/${source}`,
+    targetRefName: 'refs/heads/main',
+    title: 'chore(main): release 1.0.0',
+    description: 'body',
+    status: 'active',
+    labels: [{name: 'autorelease: pending'}],
+  });
+
+  function build(routes: FakeRoute[] = []) {
+    const f = fakeFetch(routes);
+    const api = new AzureDevOpsApi({coordinates, token: 't', fetch: f});
+    const git = new LocalGitRepository(fixture.workDir);
+    const scm = new LocalAzureDevOps(
+      {owner: 'Platform', repo: 'svc', defaultBranch: 'main'},
+      api,
+      git
+    );
+    return {scm, f};
+  }
+
+  it('createPullRequest pushes branch and opens PR', async () => {
+    const {scm, f} = build([
+      {method: 'GET', path: /\/pullrequests$/, body: {value: []}},
+      {method: 'POST', path: /\/pullrequests$/, body: adoPr(11)},
+    ]);
+    const result = await scm.createPullRequest(pr(), 'main', 'chore: release', [
+      update('a.txt', '!'),
+    ]);
+    expect(result.number).to.equal(11);
+    expect(await originGit(['show', `${head}:a.txt`])).to.equal('a!');
+    const post = f.calls.find(c => c.method === 'POST')!;
+    expect(post.body).to.deep.include({
+      sourceRefName: `refs/heads/${head}`,
+      targetRefName: 'refs/heads/main',
+      labels: [{name: 'autorelease: pending'}],
+    });
+  });
+
+  it('createPullRequest updates existing active PR instead of creating', async () => {
+    const {scm, f} = build([
+      {method: 'GET', path: /\/pullrequests$/, body: {value: [adoPr(5)]}},
+      {method: 'PATCH', path: /\/pullrequests\/5$/, body: adoPr(5)},
+    ]);
+    const result = await scm.createPullRequest(pr('new'), 'main', 'm', [
+      update('a.txt', '!'),
+    ]);
+    expect(result.number).to.equal(5);
+    expect(f.calls.map(c => c.method)).to.eql(['GET', 'PATCH']);
+    expect(f.calls[1].body).to.eql({
+      title: 'chore(main): release 1.0.0',
+      description: 'new',
+    });
+    expect(await originGit(['show', `${head}:a.txt`])).to.equal('a!');
+  });
+
+  it('createPullRequest returns placeholder without pushing when nothing changes', async () => {
+    const {scm, f} = build();
+    const result = await scm.createPullRequest(pr(), 'main', 'm', [
+      update('a.txt', ''),
+    ]);
+    expect(result.number).to.equal(0);
+    expect(f.calls).to.have.length(0);
+    expect(await originGit(['branch', '--list', head])).to.equal('');
+  });
+
+  it('createPullRequest sees commits pushed to origin after clone', async () => {
+    const other = path.join(path.dirname(fixture.workDir), 'other');
+    await execFile('git', ['clone', fixture.originDir, other]);
+    await execFile('git', ['config', 'user.name', 'o'], {cwd: other});
+    await execFile('git', ['config', 'user.email', 'o@e.com'], {cwd: other});
+    fs.writeFileSync(path.join(other, 'a.txt'), 'newer');
+    await execFile('git', ['commit', '-am', 'fix: newer'], {cwd: other});
+    await execFile('git', ['push', 'origin', 'main'], {cwd: other});
+    const {scm} = build([
+      {method: 'GET', path: /\/pullrequests$/, body: {value: []}},
+      {method: 'POST', path: /\/pullrequests$/, body: adoPr(12)},
+    ]);
+    await scm.createPullRequest(pr(), 'main', 'm', [update('a.txt', '!')]);
+    expect(await originGit(['show', `${head}:a.txt`])).to.equal('newer!');
+  });
+
+  it('overflows long body on create', async () => {
+    const {scm, f} = build([
+      {method: 'GET', path: /\/pullrequests$/, body: {value: []}},
+      {method: 'POST', path: /\/pullrequests$/, body: adoPr(13)},
+    ]);
+    const handler = new FilePullRequestOverflowHandler(scm);
+    const body = await handler.handleOverflow(releasePr('x'.repeat(5000)));
+    expect(body.length).to.be.at.most(4000);
+    expect(body).to.contain('version=GB');
+    expect(
+      await originGit(['show', `${head}--release-notes:release-notes.md`])
+    ).to.equal('x'.repeat(5000));
+    await scm.createPullRequest(pr(body), 'main', 'm', [update('a.txt', '!')]);
+    const post = f.calls.find(c => c.method === 'POST')!;
+    expect(
+      (post.body as {description: string}).description.length
+    ).to.be.at.most(4000);
+  });
+
+  it('createFileOnNewBranch url round-trips through parseOverflow', async () => {
+    const {scm} = build();
+    const branch = 'release-please/branches/main--release-notes';
+    const url = await scm.createFileOnNewBranch(
+      'release-notes.md',
+      'full notes',
+      branch,
+      'main'
+    );
+    expect(url).to.equal(
+      `${scm.webUrl}?path=/release-notes.md&version=GB${encodeURIComponent(
+        branch
+      )}`
+    );
+    const handler = new FilePullRequestOverflowHandler(scm);
+    const spy = sinon.spy(scm, 'getFileContentsOnBranch');
+    await handler.parseOverflow({
+      ...pr(
+        `This release is too large to preview in the pull request body. View the full release notes here: ${url}`
+      ),
+    });
+    expect(spy.calledOnceWithExactly('release-notes.md', branch)).to.be.true;
+    expect(await originGit(['show', `${branch}:release-notes.md`])).to.equal(
+      'full notes'
+    );
+  });
+
+  it('createPullRequest truncates body to 4000 as a safety net', async () => {
+    const {scm, f} = build([
+      {method: 'GET', path: /\/pullrequests$/, body: {value: []}},
+      {method: 'POST', path: /\/pullrequests$/, body: adoPr(14)},
+    ]);
+    await scm.createPullRequest(pr('y'.repeat(5000)), 'main', 'm', [
+      update('a.txt', '!'),
+    ]);
+    const post = f.calls.find(c => c.method === 'POST')!;
+    expect((post.body as {description: string}).description).to.have.length(
+      4000
+    );
+  });
+
+  it('createPullRequest passes draft through', async () => {
+    const {scm, f} = build([
+      {method: 'GET', path: /\/pullrequests$/, body: {value: []}},
+      {method: 'POST', path: /\/pullrequests$/, body: adoPr(15)},
+    ]);
+    await scm.createPullRequest(pr(), 'main', 'm', [update('a.txt', '!')], {
+      draft: true,
+    });
+    const post = f.calls.find(c => c.method === 'POST')!;
+    expect((post.body as {isDraft: boolean}).isDraft).to.be.true;
+  });
+
+  it('updatePullRequest adds signoff trailer', async () => {
+    const {scm, f} = build([
+      {method: 'PATCH', path: /\/pullrequests\/5$/, body: adoPr(5)},
+    ]);
+    await scm.updatePullRequest(5, releasePr('new body'), 'main', {
+      signoffUser: 'Bot <bot@example.com>',
+    });
+    expect(await originGit(['log', '-1', '--format=%B', head])).to.equal(
+      'chore(main): release 1.0.0\n\nSigned-off-by: Bot <bot@example.com>'
+    );
+    expect(f.calls[0].body).to.eql({
+      title: 'chore(main): release 1.0.0',
+      description: 'new body',
+    });
+  });
+
+  it('updatePullRequest skips push but updates PR when nothing changes', async () => {
+    const {scm, f} = build([
+      {method: 'PATCH', path: /\/pullrequests\/5$/, body: adoPr(5)},
+    ]);
+    await scm.updatePullRequest(
+      5,
+      releasePr('b', [update('a.txt', '')]),
+      'main'
+    );
+    expect(await originGit(['branch', '--list', head])).to.equal('');
+    expect(f.calls).to.have.length(1);
+  });
+
+  it('updatePullRequest applies overflow handler and truncates', async () => {
+    const {scm, f} = build([
+      {method: 'PATCH', path: /\/pullrequests\/5$/, body: adoPr(5)},
+    ]);
+    await scm.updatePullRequest(5, releasePr('z'.repeat(5000)), 'main');
+    expect(
+      (f.calls[0].body as {description: string}).description
+    ).to.have.length(4000);
+    await scm.updatePullRequest(5, releasePr('z'.repeat(5000)), 'main', {
+      pullRequestOverflowHandler: new FilePullRequestOverflowHandler(scm),
+    });
+    const desc = (f.calls[1].body as {description: string}).description;
+    expect(desc).to.contain('version=GB');
+    expect(desc.length).to.be.at.most(4000);
+  });
+
+  it('fork throws ConfigurationError on create and update', async () => {
+    const {scm} = build();
+    for (const call of [
+      () =>
+        scm.createPullRequest(pr(), 'main', 'm', [update('a.txt', '!')], {
+          fork: true,
+        }),
+      () => scm.updatePullRequest(5, releasePr('b'), 'main', {fork: true}),
+    ]) {
+      let err: unknown;
+      try {
+        await call();
+      } catch (e) {
+        err = e;
+      }
+      expect(err).to.be.instanceOf(ConfigurationError);
+      expect((err as Error).message).to.contain('forks are not supported');
+    }
+  });
+
+  const release = () => ({
+    tag: new TagName(Version.parse('1.2.3'), 'svc', '-', true),
+    sha: fixture.shas[0],
+    notes: 'the notes',
+  });
+
+  it('createRelease pushes annotated tag with notes as message', async () => {
+    const {scm} = build();
+    const result = await scm.createRelease(release());
+    expect(result.tagName).to.equal('svc-v1.2.3');
+    expect(result.sha).to.equal(fixture.shas[0]);
+    expect(result.notes).to.equal('the notes');
+    expect(result.id).to.equal(0);
+    expect(result.url).to.equal(`${scm.webUrl}?version=GTsvc-v1.2.3`);
+    expect(
+      await originGit(['cat-file', '-t', 'refs/tags/svc-v1.2.3'])
+    ).to.equal('tag');
+    expect(
+      await originGit(['tag', '-l', '--format=%(contents)', 'svc-v1.2.3'])
+    ).to.equal('the notes');
+  });
+
+  it('createRelease throws DuplicateReleaseError when tag exists', async () => {
+    const {scm} = build();
+    await scm.createRelease(release());
+    let err: unknown;
+    try {
+      await scm.createRelease(release());
+    } catch (e) {
+      err = e;
+    }
+    expect(err).to.be.instanceOf(DuplicateReleaseError);
+    expect((err as DuplicateReleaseError).tag).to.equal('svc-v1.2.3');
+  });
+
+  it('createRelease rejects draft and warns on ignored options', async () => {
+    const warn = sinon.spy();
+    const {scm} = build();
+    (scm as unknown as {logger: unknown}).logger = {
+      warn,
+      debug() {},
+      info() {},
+      error() {},
+      trace() {},
+    };
+    let err: unknown;
+    try {
+      await scm.createRelease(release(), {draft: true});
+    } catch (e) {
+      err = e;
+    }
+    expect(err).to.be.instanceOf(ConfigurationError);
+    await scm.createRelease(release(), {prerelease: true});
+    expect(warn.called).to.be.true;
+  });
+
+  it('buildChangeSet skips missing files and returns changes', async () => {
+    const {scm} = build();
+    const changes = await scm.buildChangeSet(
+      [update('a.txt', '!'), update('missing.txt', '!')],
+      'main'
+    );
+    expect([...changes.keys()]).to.eql(['a.txt']);
+    expect(changes.get('a.txt')?.content).to.equal('a!');
+    expect(changes.get('a.txt')?.originalContent).to.equal('a');
   });
 });

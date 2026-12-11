@@ -17,10 +17,15 @@ import * as path from 'path';
 import * as os from 'os';
 import * as child_process from 'child_process';
 import * as readline from 'readline';
-import {GitHubFileContents} from '@google-automations/git-file-utils';
+import {
+  GitHubFileContents,
+  DEFAULT_FILE_MODE,
+} from '@google-automations/git-file-utils';
+import {Update} from './update';
+import {mergeUpdates} from './updaters/composite';
 import {FileNotFoundError} from './errors';
 import {ROOT_PROJECT_PATH} from './manifest';
-import {ScmChangeSet, ScmTag, ScmTagIteratorOptions} from './scm';
+import {ScmChangeSet, ScmFileDiff, ScmTag, ScmTagIteratorOptions} from './scm';
 import {Logger} from './util/code-suggester/types';
 import {logger as defaultLogger} from './util/logger';
 
@@ -325,6 +330,40 @@ export class LocalGitRepository {
       GIT_COMMITTER_NAME: name,
       GIT_COMMITTER_EMAIL: email,
     };
+  }
+
+  /**
+   * Apply `updates` to the file contents found on `ref` and return the
+   * resulting changeset. Missing files are skipped unless `createIfMissing`.
+   */
+  async buildChangeSet(updates: Update[], ref: string): Promise<ScmChangeSet> {
+    const mergedUpdates = mergeUpdates(updates);
+    const changes: ScmChangeSet = new Map();
+    for (const update of mergedUpdates) {
+      let content: GitHubFileContents | undefined;
+      try {
+        content = await this.getFileContentsOnBranch(update.path, ref);
+      } catch (err) {
+        if (!(err instanceof FileNotFoundError)) throw err;
+        if (!update.createIfMissing) {
+          this.logger.warn(`file ${update.path} did not exist`);
+          continue;
+        }
+      }
+      const newContents = update.updater.updateContent(
+        content ? content.parsedContent : undefined
+      );
+      if (newContents) {
+        changes.set(update.path, {
+          content: newContents,
+          originalContent: content ? content.parsedContent : null,
+          mode: content
+            ? (content.mode as ScmFileDiff['mode'])
+            : (DEFAULT_FILE_MODE as ScmFileDiff['mode']),
+        });
+      }
+    }
+    return changes;
   }
 
   /**

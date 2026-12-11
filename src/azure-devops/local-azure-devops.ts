@@ -24,14 +24,19 @@ import {
   ScmReleaseOptions,
   ScmChangeSet,
 } from '../scm';
-import {ConfigurationError} from '../errors';
+import {ConfigurationError, DuplicateReleaseError} from '../errors';
+import {RequestError} from '@octokit/request-error';
+import {signoffCommitMessage} from '../util/signoff-commit-message';
 import {Repository} from '../repository';
 import {Commit} from '../commit';
 import {PullRequest} from '../pull-request';
 import {ReleasePullRequest} from '../release-pull-request';
 import {Update} from '../update';
 import {Release} from '../release';
-import {GitHubFileContents} from '@google-automations/git-file-utils';
+import {
+  GitHubFileContents,
+  DEFAULT_FILE_MODE,
+} from '@google-automations/git-file-utils';
 import {Logger, logger as defaultLogger} from '../util/logger';
 import {LocalGitRepository} from '../local-git-repository';
 import {AzureDevOpsApi} from './api';
@@ -300,7 +305,7 @@ export class LocalAzureDevOps implements Scm {
         id: id++,
         tagName: tag.name,
         sha: tag.sha,
-        url: `${this.webUrl}?version=GT${encodeURIComponent(tag.name)}`,
+        url: this.releaseUrl(tag.name),
       };
     }
   }
@@ -339,47 +344,196 @@ export class LocalAzureDevOps implements Scm {
     );
   }
 
-  // Write side: implemented in a later task.
+  private releaseUrl(tagName: string): string {
+    return `${this.webUrl}?version=GT${encodeURIComponent(tagName)}`;
+  }
+
+  private assertNoFork(fork: boolean | undefined) {
+    if (fork === true) {
+      throw new ConfigurationError(
+        'forks are not supported on Azure DevOps',
+        'core',
+        `${this.repository.owner}/${this.repository.repo}`
+      );
+    }
+  }
+
+  /**
+   * Commit `updates` on top of a freshly fetched origin/<target> and force
+   * push them to `branch`. Returns false (and pushes nothing) when the
+   * changeset produces no tree change.
+   */
+  private async commitAndPush(
+    updates: Update[],
+    targetBranch: string,
+    branch: string,
+    message: string
+  ): Promise<boolean> {
+    // A reused pipeline checkout may hold a stale origin/<target>.
+    await this.git.git(['fetch', 'origin', targetBranch]);
+    const baseRef = `origin/${targetBranch}`;
+    const changes = await this.buildChangeSet(updates, baseRef);
+    const baseSha = (await this.git.git(['rev-parse', baseRef])).trim();
+    const sha = await this.git.commitChangeSet(changes, baseRef, message);
+    if (sha === baseSha) {
+      return false;
+    }
+    await this.git.pushRef(sha, `refs/heads/${branch}`, {force: true});
+    return true;
+  }
 
   async createPullRequest(
-    _pullRequest: PullRequest,
-    _targetBranch: string,
-    _message: string,
-    _updates: Update[],
-    _options?: ScmCreatePullRequestOptions
+    pullRequest: PullRequest,
+    targetBranch: string,
+    message: string,
+    updates: Update[],
+    options?: ScmCreatePullRequestOptions
   ): Promise<PullRequest> {
-    throw new Error('not implemented');
+    this.assertNoFork(options?.fork);
+    const pushed = await this.commitAndPush(
+      updates,
+      targetBranch,
+      pullRequest.headBranchName,
+      message
+    );
+    if (!pushed) {
+      this.logger.warn(
+        'no code changes detected, skipping pull request creation'
+      );
+      return {
+        headBranchName: pullRequest.headBranchName,
+        baseBranchName: targetBranch,
+        number: 0,
+        title: pullRequest.title,
+        body: pullRequest.body,
+        labels: pullRequest.labels,
+        files: [],
+      };
+    }
+    const title = pullRequest.title;
+    const description = pullRequest.body.slice(0, this.maxPullRequestBodySize);
+    for await (const open of this.pullRequestIterator(
+      targetBranch,
+      'OPEN',
+      Number.MAX_SAFE_INTEGER,
+      false
+    )) {
+      if (open.headBranchName === pullRequest.headBranchName) {
+        return this.api.updatePullRequest(open.number, {title, description});
+      }
+    }
+    return this.api.createPullRequest({
+      sourceBranch: pullRequest.headBranchName,
+      targetBranch,
+      title,
+      description,
+      labels: pullRequest.labels,
+      draft: !!options?.draft,
+    });
   }
 
   async updatePullRequest(
-    _number: number,
-    _pullRequest: ReleasePullRequest,
-    _targetBranch: string,
-    _options?: ScmUpdatePullRequestOptions
+    number: number,
+    pullRequest: ReleasePullRequest,
+    targetBranch: string,
+    options?: ScmUpdatePullRequestOptions
   ): Promise<PullRequest> {
-    throw new Error('not implemented');
+    this.assertNoFork(options?.fork);
+    const title = pullRequest.title.toString();
+    const message = options?.signoffUser
+      ? signoffCommitMessage(title, options.signoffUser)
+      : title;
+    const body = (
+      options?.pullRequestOverflowHandler
+        ? await options.pullRequestOverflowHandler.handleOverflow(
+            pullRequest,
+            this.maxPullRequestBodySize
+          )
+        : pullRequest.body
+    )
+      .toString()
+      .slice(0, this.maxPullRequestBodySize);
+    const pushed = await this.commitAndPush(
+      pullRequest.updates,
+      targetBranch,
+      pullRequest.headRefName,
+      message
+    );
+    if (!pushed) {
+      this.logger.warn('no code changes detected, skipping push');
+    }
+    return this.api.updatePullRequest(number, {title, description: body});
   }
 
   async createRelease(
-    _release: Release,
-    _options?: ScmReleaseOptions
+    release: Release,
+    options?: ScmReleaseOptions
   ): Promise<ScmRelease> {
-    throw new Error('not implemented');
+    if (options?.draft) {
+      throw new ConfigurationError(
+        'draft releases are not supported on Azure DevOps',
+        'core',
+        `${this.repository.owner}/${this.repository.repo}`
+      );
+    }
+    if (options?.prerelease || options?.makeLatest || options?.forceTag) {
+      this.logger.warn(
+        'prerelease, makeLatest and forceTag are ignored on Azure DevOps'
+      );
+    }
+    const tag = release.tag.toString();
+    try {
+      await this.git.createAnnotatedTag(tag, release.sha, release.notes);
+    } catch (err) {
+      if (err instanceof Error && /already exists/.test(err.message)) {
+        throw new DuplicateReleaseError(
+          new RequestError('tag already exists', 422, {
+            request: {method: 'POST', url: this.webUrl, headers: {}},
+          }),
+          tag
+        );
+      }
+      throw err;
+    }
+    return {
+      id: 0,
+      name: release.name,
+      tagName: tag,
+      sha: release.sha,
+      notes: release.notes,
+      url: this.releaseUrl(tag),
+    };
   }
 
   async createFileOnNewBranch(
-    _filename: string,
-    _contents: string,
-    _newBranchName: string,
-    _baseBranchName: string
+    filename: string,
+    contents: string,
+    newBranchName: string,
+    baseBranchName: string
   ): Promise<string> {
-    throw new Error('not implemented');
+    await this.git.git(['fetch', 'origin', baseBranchName]);
+    const baseRef = `origin/${baseBranchName}`;
+    const changes: ScmChangeSet = new Map([
+      [
+        filename,
+        {mode: DEFAULT_FILE_MODE, content: contents, originalContent: null},
+      ],
+    ]);
+    const sha = await this.git.commitChangeSet(
+      changes,
+      baseRef,
+      `docs: add ${filename}`
+    );
+    await this.git.pushRef(sha, `refs/heads/${newBranchName}`, {force: true});
+    return `${this.webUrl}?path=/${filename}&version=GB${encodeURIComponent(
+      newBranchName
+    )}`;
   }
 
   async buildChangeSet(
-    _updates: Update[],
-    _defaultBranch: string
+    updates: Update[],
+    defaultBranch: string
   ): Promise<ScmChangeSet> {
-    throw new Error('not implemented');
+    return this.git.buildChangeSet(updates, defaultBranch);
   }
 }
