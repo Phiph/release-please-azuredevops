@@ -1,0 +1,44 @@
+# Container image: build and push to Azure Container Registry when a release
+# is created, tagged with the full version plus floating major/minor tags.
+trigger:
+  branches:
+    include: [main]
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  acrServiceConnection: my-acr-connection # Docker registry service connection
+  imageRepository: my-team/my-app
+
+stages:
+  - stage: release_please
+    jobs:
+      - job: release_please
+        steps:
+          - template: templates/release-please.yml
+
+  - stage: image
+    dependsOn: release_please
+    condition: eq(stageDependencies.release_please.release_please.outputs['release.release_created'], 'true')
+    variables:
+      tag: $[ stageDependencies.release_please.release_please.outputs['release.tag_name'] ]
+      version: $[ stageDependencies.release_please.release_please.outputs['release.version'] ]
+      major: $[ stageDependencies.release_please.release_please.outputs['release.major'] ]
+      minor: $[ stageDependencies.release_please.release_please.outputs['release.minor'] ]
+    jobs:
+      - job: build_push
+        steps:
+          - checkout: self
+            fetchTags: true
+          - script: git checkout "$(tag)"
+          - task: Docker@2
+            inputs:
+              command: buildAndPush
+              containerRegistry: $(acrServiceConnection)
+              repository: $(imageRepository)
+              tags: |
+                $(version)
+                $(major).$(minor)
+                $(major)

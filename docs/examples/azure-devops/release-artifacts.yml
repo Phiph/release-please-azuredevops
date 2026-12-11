@@ -1,0 +1,43 @@
+# "Attach files to the release": Azure DevOps has no release object, so
+# publish the build output as a pipeline artifact named after the tag (and,
+# optionally, as a Universal Package versioned like the release).
+trigger:
+  branches:
+    include: [main]
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  - stage: release_please
+    jobs:
+      - job: release_please
+        steps:
+          - template: templates/release-please.yml
+
+  - stage: artifacts
+    dependsOn: release_please
+    condition: eq(stageDependencies.release_please.release_please.outputs['release.release_created'], 'true')
+    variables:
+      tag: $[ stageDependencies.release_please.release_please.outputs['release.tag_name'] ]
+      version: $[ stageDependencies.release_please.release_please.outputs['release.version'] ]
+    jobs:
+      - job: package
+        steps:
+          - checkout: self
+            fetchTags: true
+          - script: git checkout "$(tag)"
+          - script: make dist # whatever produces ./dist
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: dist
+              artifact: release-$(tag)
+          - task: UniversalPackages@0
+            inputs:
+              command: publish
+              publishDirectory: dist
+              vstsFeedPublish: my-project/my-feed
+              vstsFeedPackagePublish: my-app
+              versionOption: custom
+              versionPublish: $(version)

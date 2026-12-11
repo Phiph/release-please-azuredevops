@@ -78,6 +78,9 @@ Notes:
   `.release-please-manifest.json` in the repo. See
   [manifest-releaser.md](manifest-releaser.md).
 
+More pipelines (publish on release, monorepo outputs, Docker, floating tags,
+PR validation): [azure-devops-examples.md](azure-devops-examples.md).
+
 ## Publishing the fork
 
 Public npm, from a clean checkout of the release commit:

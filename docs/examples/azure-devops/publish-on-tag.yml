@@ -1,0 +1,26 @@
+# Separate publish pipeline triggered by the release tag. Pushes made with
+# System.AccessToken do trigger CI on Azure Repos, so this fires once per
+# tag release-please creates. Keep release-please itself in basic.yml.
+#
+# For "build on the release PR, publish exactly those artifacts on the tag",
+# see the two-phase setup described in docs/azure-devops-examples.md.
+trigger:
+  branches:
+    exclude: ['*']
+  tags:
+    include: ['v*.*.*'] # not floating v1 / v1.2 tags; monorepo: ['*-v*.*.*'] and parse the component from Build.SourceBranchName
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+  - task: UseNode@1
+    inputs:
+      version: '22.x'
+  - task: npmAuthenticate@0
+    inputs:
+      workingFile: .npmrc
+  - script: npm ci && npm test && npm publish
+    displayName: Publish $(Build.SourceBranchName)

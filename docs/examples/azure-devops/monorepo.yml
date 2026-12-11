@@ -1,0 +1,48 @@
+# Monorepo (manifest with components): one job per package, each runs only
+# when that package was released. Mirrors the action's per-path outputs
+# (`steps.release.outputs['packages/core--release_created']`).
+#
+# Output names use the component: `core-v1.2.3` -> core_release_created,
+# core_version, core_tag_name. Set `component` for each package in
+# release-please-config.json so tags are predictable.
+trigger:
+  branches:
+    include: [main]
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+parameters:
+  - name: packages # component -> path
+    type: object
+    default:
+      - component: core
+        path: packages/core
+      - component: cli
+        path: packages/cli
+
+jobs:
+  - job: release_please
+    steps:
+      - template: templates/release-please.yml
+
+  - ${{ each pkg in parameters.packages }}:
+      - job: publish_${{ pkg.component }}
+        dependsOn: release_please
+        condition: eq(dependencies.release_please.outputs['release.${{ pkg.component }}_release_created'], 'true')
+        variables:
+          version: $[ dependencies.release_please.outputs['release.${{ pkg.component }}_version'] ]
+          tag: $[ dependencies.release_please.outputs['release.${{ pkg.component }}_tag_name'] ]
+        steps:
+          - checkout: self
+            fetchTags: true
+          - script: git checkout "$(tag)"
+          - task: UseNode@1
+            inputs:
+              version: '22.x'
+          - task: npmAuthenticate@0
+            inputs:
+              workingFile: .npmrc
+          - script: npm install && npm test --workspace ${{ pkg.path }} && npm publish --workspace ${{ pkg.path }}
+            displayName: Publish ${{ pkg.component }} $(version)
