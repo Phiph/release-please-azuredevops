@@ -59,6 +59,8 @@ export {
 } from './changelog-notes';
 export {Logger, setLogger} from './util/logger';
 export {GitHub} from './github';
+export {LocalAzureDevOps} from './azure-devops/local-azure-devops';
+export {AzureDevOpsChangelogNotes} from './azure-devops/changelog-notes';
 export const configSchema = require('../../schemas/config.json');
 export const manifestSchema = require('../../schemas/manifest.json');
 

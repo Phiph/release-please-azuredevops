@@ -12,7 +12,11 @@ Options:
                                 debugging).           [boolean] [default: false]
   --plugin                      load plugin named release-please-<plugin-name>
                                                            [array] [default: []]
+  --provider                    Source control provider hosting the repository
+                         [choices: "github", "azure-devops"] [default: "github"]
   --token                       GitHub token with repo write permissions
+                                (azure-devops: PAT, falls back to
+                                SYSTEM_ACCESSTOKEN)
   --api-url                     URL to use when making API requests
                                     [string] [default: "https://api.github.com"]
   --graphql-url                 URL to use when making GraphQL requests
@@ -93,7 +97,10 @@ Options:
                         debugging).                   [boolean] [default: false]
   --plugin              load plugin named release-please-<plugin-name>
                                                            [array] [default: []]
-  --token               GitHub token with repo write permissions
+  --provider            Source control provider hosting the repository
+                         [choices: "github", "azure-devops"] [default: "github"]
+  --token               GitHub token with repo write permissions (azure-devops:
+                        PAT, falls back to SYSTEM_ACCESSTOKEN)
   --api-url             URL to use when making API requests
                                     [string] [default: "https://api.github.com"]
   --graphql-url         URL to use when making GraphQL requests
@@ -139,7 +146,10 @@ Options:
                         debugging).                   [boolean] [default: false]
   --plugin              load plugin named release-please-<plugin-name>
                                                            [array] [default: []]
-  --token               GitHub token with repo write permissions
+  --provider            Source control provider hosting the repository
+                         [choices: "github", "azure-devops"] [default: "github"]
+  --token               GitHub token with repo write permissions (azure-devops:
+                        PAT, falls back to SYSTEM_ACCESSTOKEN)
   --api-url             URL to use when making API requests
                                     [string] [default: "https://api.github.com"]
   --graphql-url         URL to use when making GraphQL requests
@@ -191,7 +201,12 @@ Options:
   --plugin                          load plugin named
                                     release-please-<plugin-name>
                                                            [array] [default: []]
+  --provider                        Source control provider hosting the
+                                    repository
+                         [choices: "github", "azure-devops"] [default: "github"]
   --token                           GitHub token with repo write permissions
+                                    (azure-devops: PAT, falls back to
+                                    SYSTEM_ACCESSTOKEN)
   --api-url                         URL to use when making API requests
                                     [string] [default: "https://api.github.com"]
   --graphql-url                     URL to use when making GraphQL requests

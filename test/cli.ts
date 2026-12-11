@@ -25,6 +25,12 @@ import {
 import snapshot = require('snap-shot-it');
 import {GitHub} from '../src/github';
 import {ParseCallback} from 'yargs';
+import {LocalAzureDevOps} from '../src/azure-devops/local-azure-devops';
+import {
+  registerChangelogNotes,
+  unregisterChangelogNotes,
+} from '../src/factories/changelog-notes-factory';
+import {DefaultChangelogNotes} from '../src/changelog-notes/default';
 
 const sandbox = sinon.createSandbox();
 
@@ -1600,6 +1606,120 @@ describe('CLI', () => {
         sinon.match.array,
         {}
       );
+    });
+  });
+
+  describe('azure-devops provider', () => {
+    const REPO_URL = 'https://dev.azure.com/acme/Platform/_git/svc';
+    let fakeAdo: LocalAzureDevOps;
+    let adoCreateStub: sinon.SinonStub;
+    let fromManifestStub: sinon.SinonStub;
+    let createReleasesStub: sinon.SinonStub;
+    let savedToken: string | undefined;
+    beforeEach(() => {
+      savedToken = process.env.SYSTEM_ACCESSTOKEN;
+      delete process.env.SYSTEM_ACCESSTOKEN;
+      fakeAdo = {
+        repository: {owner: 'Platform', repo: 'svc', defaultBranch: 'main'},
+      } as unknown as LocalAzureDevOps;
+      adoCreateStub = sandbox
+        .stub(LocalAzureDevOps, 'create')
+        .resolves(fakeAdo);
+      fromManifestStub = sandbox
+        .stub(Manifest, 'fromManifest')
+        .resolves(fakeManifest);
+      sandbox.stub(fakeManifest, 'createPullRequests').resolves([]);
+      createReleasesStub = sandbox
+        .stub(fakeManifest, 'createReleases')
+        .resolves([]);
+    });
+    afterEach(() => {
+      // undo registerAzureDevOpsChangelogNotes() so other tests are unaffected
+      unregisterChangelogNotes('azure-devops');
+      registerChangelogNotes(
+        'default',
+        options => new DefaultChangelogNotes(options)
+      );
+      if (savedToken === undefined) {
+        delete process.env.SYSTEM_ACCESSTOKEN;
+      } else {
+        process.env.SYSTEM_ACCESSTOKEN = savedToken;
+      }
+    });
+
+    it('creates LocalAzureDevOps with repo url and token', async () => {
+      await parser.parseAsync(
+        `release-pr --provider azure-devops --repo-url ${REPO_URL} --token t`
+      );
+      sinon.assert.calledOnceWithExactly(adoCreateStub, {
+        repoUrl: REPO_URL,
+        token: 't',
+        defaultBranch: undefined,
+        localRepoPath: undefined,
+        cloneDepth: undefined,
+      });
+      sinon.assert.notCalled(gitHubCreateStub);
+      sinon.assert.calledOnce(fromManifestStub);
+      expect(fromManifestStub.firstCall.args[0]).to.equal(fakeAdo);
+    });
+
+    it('falls back to SYSTEM_ACCESSTOKEN', async () => {
+      process.env.SYSTEM_ACCESSTOKEN = 'env-tok';
+      await parser.parseAsync(
+        `release-pr --provider azure-devops --repo-url ${REPO_URL}`
+      );
+      sinon.assert.calledOnce(adoCreateStub);
+      expect(adoCreateStub.firstCall.args[0].token).to.equal('env-tok');
+    });
+
+    it('prefers --token over SYSTEM_ACCESSTOKEN', async () => {
+      process.env.SYSTEM_ACCESSTOKEN = 'env-tok';
+      await parser.parseAsync(
+        `release-pr --provider azure-devops --repo-url ${REPO_URL} --token t`
+      );
+      expect(adoCreateStub.firstCall.args[0].token).to.equal('t');
+    });
+
+    it('does not use SYSTEM_ACCESSTOKEN for github', async () => {
+      process.env.SYSTEM_ACCESSTOKEN = 'env-tok';
+      await parser.parseAsync(
+        'release-pr --repo-url=googleapis/release-please-cli'
+      );
+      sinon.assert.calledOnceWithExactly(gitHubCreateStub, {
+        owner: 'googleapis',
+        repo: 'release-please-cli',
+        token: undefined,
+        apiUrl: 'https://api.github.com',
+        graphqlUrl: 'https://api.github.com',
+      });
+    });
+
+    it('passes target branch, local path and clone depth', async () => {
+      await parser.parseAsync(
+        `release-pr --provider azure-devops --repo-url ${REPO_URL} --token t --target-branch=1.x --local-path=/tmp/x --local-clone-depth=5`
+      );
+      sinon.assert.calledOnceWithExactly(adoCreateStub, {
+        repoUrl: REPO_URL,
+        token: 't',
+        defaultBranch: '1.x',
+        localRepoPath: '/tmp/x',
+        cloneDepth: 5,
+      });
+    });
+
+    it('dispatches release alias to the github-release handler', async () => {
+      await parser.parseAsync(
+        `release --provider azure-devops --repo-url ${REPO_URL} --token t`
+      );
+      sinon.assert.calledOnce(adoCreateStub);
+      sinon.assert.calledOnce(createReleasesStub);
+    });
+
+    it('github-release also works with azure-devops', async () => {
+      await parser.parseAsync(
+        `github-release --provider azure-devops --repo-url ${REPO_URL} --token t`
+      );
+      sinon.assert.calledOnce(createReleasesStub);
     });
   });
 
