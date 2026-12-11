@@ -287,4 +287,59 @@ describe('LocalGitRepository plumbing writes', () => {
     const sha = sh(['rev-parse', 'origin/main'], repo.cloneDir);
     expect((await repo.changedFiles(sha)).sort()).to.eql(['b.txt', 'c/d.txt']);
   });
+
+  it('createAnnotatedTag succeeds over a stale local-only tag', async () => {
+    const head = sh(['rev-parse', 'origin/main'], repo.cloneDir);
+    const first = sh(['rev-parse', `${head}^`], repo.cloneDir);
+    sh(['tag', '-a', 'v9.9.9', '-m', 'stale', first], repo.cloneDir);
+    await repo.createAnnotatedTag('v9.9.9', head, 'real');
+    expect(
+      sh(['rev-parse', 'refs/tags/v9.9.9^{commit}'], fixture.originDir)
+    ).to.equal(head);
+  });
+
+  it('changedFiles returns unicode and spaced paths unquoted', async () => {
+    const sha = await repo.commitChangeSet(
+      new Map([
+        ['café.txt', {mode: '100644', content: 'c', originalContent: null}],
+        [
+          'dir with space/a.txt',
+          {mode: '100644', content: 'a', originalContent: null},
+        ],
+      ]),
+      'origin/main',
+      'chore: unicode'
+    );
+    expect((await repo.changedFiles(sha)).sort()).to.eql([
+      'café.txt',
+      'dir with space/a.txt',
+    ]);
+  });
+
+  it('commitChangeSet returns base sha for no-op changesets', async () => {
+    const base = sh(['rev-parse', 'origin/main'], repo.cloneDir);
+    expect(await repo.commitChangeSet(new Map(), 'origin/main', 'm')).to.equal(
+      base
+    );
+    expect(
+      await repo.commitChangeSet(
+        new Map([
+          ['a.txt', {mode: '100644', content: 'one', originalContent: 'one'}],
+        ]),
+        'origin/main',
+        'm'
+      )
+    ).to.equal(base);
+  });
+
+  it('commitChangeSet handles file/directory conflicts', async () => {
+    const sha = await repo.commitChangeSet(
+      new Map([
+        ['a.txt/b', {mode: '100644', content: 'x', originalContent: null}],
+      ]),
+      'origin/main',
+      'chore: conflict'
+    );
+    expect(sh(['show', `${sha}:a.txt/b`], repo.cloneDir)).to.equal('x');
+  });
 });

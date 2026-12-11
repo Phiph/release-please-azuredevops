@@ -50,6 +50,9 @@ export const DEFAULT_GIT_IDENTITY: GitIdentity = {
   email: 'release-please@users.noreply.local',
 };
 
+// Never C-quote non-ASCII paths in git output.
+const GIT_BASE_ARGS = ['-c', 'core.quotepath=false'];
+
 interface GitOptions {
   env?: NodeJS.ProcessEnv;
   input?: string;
@@ -157,7 +160,7 @@ export class LocalGitRepository {
     callback: (line: string) => void
   ): Promise<void> {
     return new Promise((resolve, reject) => {
-      const child = child_process.spawn('git', args, {
+      const child = child_process.spawn('git', [...GIT_BASE_ARGS, ...args], {
         cwd: this.cloneDir,
         env: {...process.env, ...this.env},
       });
@@ -327,7 +330,8 @@ export class LocalGitRepository {
   /**
    * Create a commit on top of `baseRef` containing `changes`, using a
    * temporary index so the working tree and real index are untouched.
-   * Returns the new commit sha.
+   * Returns the new commit sha, or baseRef's sha when the changeset produces
+   * no changes.
    */
   async commitChangeSet(
     changes: ScmChangeSet,
@@ -367,6 +371,8 @@ export class LocalGitRepository {
         }
       }
       const tree = (await this.git(['write-tree'], {env})).trim();
+      const baseTree = (await this.git(['rev-parse', `${base}^{tree}`])).trim();
+      if (tree === baseTree) return base;
       const sha = await this.git(
         ['commit-tree', tree, '-p', base, '-m', message],
         {env: {...env, ...this.identityEnv(identity)}}
@@ -406,10 +412,18 @@ export class LocalGitRepository {
     if (remote.trim()) {
       throw new Error(`Tag ${name} already exists on remote`);
     }
+    // A stale local tag (e.g. from a failed earlier push) must not look like
+    // an existing release.
+    await this.git(['tag', '-d', name]).catch(() => undefined);
     await this.git(['tag', '-a', name, '-m', message, sha], {
       env: this.identityEnv(identity),
     });
-    await this.git(['push', 'origin', `${ref}:${ref}`]);
+    try {
+      await this.git(['push', 'origin', `${ref}:${ref}`]);
+    } catch (err) {
+      await this.git(['tag', '-d', name]).catch(() => undefined);
+      throw err;
+    }
   }
 
   /**
@@ -515,7 +529,7 @@ function runGit(
   options: {cwd: string; env?: NodeJS.ProcessEnv; input?: string}
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = child_process.spawn('git', args, {
+    const child = child_process.spawn('git', [...GIT_BASE_ARGS, ...args], {
       cwd: options.cwd,
       env: {...process.env, ...options.env},
     });
