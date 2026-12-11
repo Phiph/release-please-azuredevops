@@ -116,6 +116,149 @@ describe('LocalAzureDevOps', () => {
     expect(releases[0].url).to.equal(`${scm.webUrl}?version=GTv1.1.0`);
   });
 
+  it('releaseIterator respects maxResults', async () => {
+    const {scm} = build();
+    const releases = [];
+    for await (const r of scm.releaseIterator({maxResults: 1}))
+      releases.push(r);
+    expect(releases).to.have.length(1);
+  });
+
+  it('releaseIterator url-encodes the tag name', async () => {
+    const other = await createGitFixture(
+      [{message: 'chore: init', files: {'a.txt': 'a'}}],
+      {tags: {'release/1.0': 0}}
+    );
+    try {
+      const git = new LocalGitRepository(other.workDir);
+      const api = new AzureDevOpsApi({
+        coordinates,
+        token: 't',
+        fetch: fakeFetch([]),
+      });
+      const scm = new LocalAzureDevOps(
+        {owner: 'Platform', repo: 'svc', defaultBranch: 'main'},
+        api,
+        git
+      );
+      const releases = [];
+      for await (const r of scm.releaseIterator()) releases.push(r);
+      expect(releases[0].url).to.equal(`${scm.webUrl}?version=GTrelease%2F1.0`);
+    } finally {
+      await other.cleanup();
+    }
+  });
+
+  it('mergeCommitIterator without backfillFiles omits files', async () => {
+    const {scm} = build();
+    const commits = [];
+    for await (const c of scm.mergeCommitIterator('main', {
+      backfillFiles: false,
+    }))
+      commits.push(c);
+    expect(commits[1].files).to.be.undefined;
+    expect(commits[1].pullRequest?.files).to.eql([]);
+  });
+
+  it('commitsSince respects maxResults', async () => {
+    const {scm} = build();
+    const commits = await scm.commitsSince('main', () => false, {
+      maxResults: 2,
+    });
+    expect(commits).to.have.length(2);
+  });
+
+  it('bodyless merged PR commit has just the title as message', async () => {
+    const other = await createGitFixture([
+      {message: 'chore: init', files: {'a.txt': 'a'}},
+      {message: 'Merged PR 9: fix: x', files: {'c.txt': 'c'}},
+    ]);
+    try {
+      const api = new AzureDevOpsApi({
+        coordinates,
+        token: 't',
+        fetch: fakeFetch([]),
+      });
+      const scm = new LocalAzureDevOps(
+        {owner: 'Platform', repo: 'svc', defaultBranch: 'main'},
+        api,
+        new LocalGitRepository(other.workDir)
+      );
+      const commits = await scm.commitsSince('main', () => false);
+      expect(commits[0].message).to.equal('fix: x');
+      expect(commits[0].pullRequest?.number).to.equal(9);
+    } finally {
+      await other.cleanup();
+    }
+  });
+
+  it('pullRequestIterator defaults to merged status', async () => {
+    const {scm, f} = build([
+      {method: 'GET', path: /\/pullrequests$/, body: {value: []}},
+    ]);
+    for await (const _ of scm.pullRequestIterator('main')) {
+      // none
+    }
+    expect(f.calls[0].url.searchParams.get('searchCriteria.status')).to.equal(
+      'completed'
+    );
+  });
+
+  it('pullRequestIterator yields empty files when merge commit is missing locally', async () => {
+    const {scm} = build([
+      {
+        method: 'GET',
+        path: /\/pullrequests$/,
+        body: {
+          value: [
+            {
+              pullRequestId: 8,
+              sourceRefName: 'refs/heads/f',
+              targetRefName: 'refs/heads/main',
+              title: 't',
+              status: 'completed',
+              lastMergeCommit: {commitId: 'f'.repeat(40)},
+            },
+          ],
+        },
+      },
+    ]);
+    const prs = [];
+    for await (const pr of scm.pullRequestIterator('main', 'MERGED', 1, true))
+      prs.push(pr);
+    expect(prs).to.have.length(1);
+    expect(prs[0].files).to.eql([]);
+  });
+
+  it('pullRequestIterator does not touch git for open PRs', async () => {
+    const {scm} = build([
+      {
+        method: 'GET',
+        path: /\/pullrequests$/,
+        body: {
+          value: [
+            {
+              pullRequestId: 3,
+              sourceRefName: 'refs/heads/f',
+              targetRefName: 'refs/heads/main',
+              title: 't',
+              status: 'active',
+            },
+          ],
+        },
+      },
+    ]);
+    (scm as unknown as {git: unknown}).git = {
+      changedFiles: () => {
+        throw new Error('git must not be called');
+      },
+    };
+    const prs = [];
+    for await (const pr of scm.pullRequestIterator('main', 'OPEN', 10, true))
+      prs.push(pr);
+    expect(prs[0].files).to.eql([]);
+  });
+
   it('pullRequestIterator fills files from merge commit when includeFiles', async () => {
     const {scm} = build([
       {
@@ -140,7 +283,7 @@ describe('LocalAzureDevOps', () => {
       withFiles.push(pr);
     expect(withFiles[0].files).to.have.members(['src/a.ts', 'package.json']);
     const without = [];
-    for await (const pr of scm.pullRequestIterator('main', 'MERGED', 10))
+    for await (const pr of scm.pullRequestIterator('main', 'MERGED', 10, false))
       without.push(pr);
     expect(without[0].files).to.eql([]);
   });

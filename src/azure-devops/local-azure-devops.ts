@@ -193,19 +193,28 @@ export class LocalAzureDevOps implements Scm {
 
   async *pullRequestIterator(
     targetBranch: string,
-    status?: 'OPEN' | 'CLOSED' | 'MERGED',
-    maxResults?: number,
-    includeFiles?: boolean
+    status: 'OPEN' | 'CLOSED' | 'MERGED' = 'MERGED',
+    maxResults: number = Number.MAX_SAFE_INTEGER,
+    includeFiles = true
   ): AsyncGenerator<PullRequest, void, void> {
     for await (const pr of this.api.pullRequestIterator(
       targetBranch,
       status,
       maxResults
     )) {
-      if (includeFiles && pr.mergeCommitOid) {
-        yield {...pr, files: await this.git.changedFiles(pr.mergeCommitOid)};
-      } else {
+      if (!includeFiles || !pr.mergeCommitOid) {
         yield pr;
+        continue;
+      }
+      try {
+        yield {...pr, files: await this.git.changedFiles(pr.mergeCommitOid)};
+      } catch (err) {
+        this.logger.warn(
+          `could not list files for pull request ${pr.number} (${
+            pr.mergeCommitOid
+          }): ${err instanceof Error ? err.message : String(err)}`
+        );
+        yield {...pr, files: []};
       }
     }
   }
@@ -219,7 +228,7 @@ export class LocalAzureDevOps implements Scm {
         id: id++,
         tagName: tag.name,
         sha: tag.sha,
-        url: `${this.webUrl}?version=GT${tag.name}`,
+        url: `${this.webUrl}?version=GT${encodeURIComponent(tag.name)}`,
       };
     }
   }
