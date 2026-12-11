@@ -218,6 +218,9 @@ version.
 | Forks           | Not supported. `fork: true` is an error.                                                                                                                               |
 | Labels          | Map to Azure DevOps PR tags (`autorelease: pending` / `autorelease: tagged`).                                                                                          |
 | `#n` references | Link to **work items** (`_workitems/edit/n`), not PRs. Compare links use `branchCompare`.                                                                              |
+| Snoozing        | Abandon the release PR and add `autorelease: snooze`. ADO can't edit abandoned PRs, so when new changes land release-please opens a **replacement** release PR (same labels, minus snooze) instead of editing the old one. GitHub reaches the same state one run later. |
+| Merge strategy  | New release PRs preselect **squash** in the completion dialog. ADO's squash message is `Merged PR <n>: <title>` plus the PR description, so `BREAKING CHANGE:` and `Release-As:` footers go in the **description**. |
+| CLI completion  | `az repos pr update --status completed` uses "Merge pull request N from …" as the message, not the title. Pass `--merge-commit-message "<conventional title>"` for feature PRs, or complete in the web UI. |
 
 ## CI loops
 
