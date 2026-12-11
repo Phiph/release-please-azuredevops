@@ -469,6 +469,71 @@ describe('AzureDevOpsApi pull requests', () => {
     expect(f.calls[1].body).to.deep.equal({title: 't', description: 'd'});
   });
 
+  it('updatePullRequest opens a new PR when the old one is abandoned', async () => {
+    // ADO refuses to edit abandoned PRs (GitHub allows editing closed ones).
+    const notEditable = {
+      message: 'TF401181: The pull request cannot be edited due to its state.',
+      typeKey: 'GitPullRequestNotEditableException',
+    };
+    const f = fakeFetch([
+      {
+        method: 'PATCH',
+        path: /\/pullrequests\/9$/,
+        status: 400,
+        body: notEditable,
+      },
+      {
+        method: 'GET',
+        path: /\/pullrequests\/9$/,
+        body: rawPr(9, {
+          status: 'abandoned',
+          labels: [
+            {name: 'autorelease: pending'},
+            {name: 'autorelease: snooze'},
+          ],
+        }),
+      },
+      {
+        method: 'POST',
+        path: /\/pullrequests$/,
+        body: rawPr(13, {status: 'active'}),
+      },
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    const pr = await api.updatePullRequest(9, {title: 't', description: 'd'});
+    expect(pr.number).to.equal(13);
+    expect(f.calls.map(c => c.method)).to.eql(['PATCH', 'GET', 'POST']);
+    expect(f.calls[2].body).to.deep.equal({
+      sourceRefName: 'refs/heads/release-please--branches--main',
+      targetRefName: 'refs/heads/main',
+      title: 't',
+      description: 'd',
+      isDraft: false,
+      labels: [{name: 'autorelease: pending'}],
+      completionOptions: {mergeStrategy: 'squash'},
+    });
+  });
+
+  it('updatePullRequest rethrows not-editable errors for PRs that are not abandoned', async () => {
+    const f = fakeFetch([
+      {
+        method: 'PATCH',
+        path: /\/pullrequests\/9$/,
+        status: 400,
+        body: {typeKey: 'GitPullRequestNotEditableException'},
+      },
+      {method: 'GET', path: /\/pullrequests\/9$/, body: rawPr(9)},
+    ]);
+    const api = new AzureDevOpsApi({coordinates, token: 'tok', fetch: f});
+    try {
+      await api.updatePullRequest(9, {title: 't', description: 'd'});
+      expect.fail('should throw');
+    } catch (e) {
+      expect((e as AzureDevOpsApiError).status).to.equal(400);
+    }
+    expect(f.calls.map(c => c.method)).to.eql(['PATCH', 'GET']);
+  });
+
   it('createPullRequest sends refs/heads prefixed refs and labels', async () => {
     const f = fakeFetch([
       {method: 'POST', path: /\/pullrequests$/, body: rawPr(12)},
@@ -490,6 +555,7 @@ describe('AzureDevOpsApi pull requests', () => {
       description: 'D',
       isDraft: true,
       labels: [{name: 'autorelease: pending'}],
+      completionOptions: {mergeStrategy: 'squash'},
     });
   });
 

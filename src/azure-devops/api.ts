@@ -17,6 +17,9 @@ import {Logger, logger as defaultLogger} from '../util/logger';
 import {AzureDevOpsRepoCoordinates} from './repository-url';
 import {PullRequest} from '../pull-request';
 
+// Mirrors SNOOZE_LABEL in manifest.ts (not imported, to avoid a cycle).
+const SNOOZE_LABEL = 'autorelease: snooze';
+
 const API_VERSION = '7.1';
 const LABELS_API_VERSION = '7.1-preview.1';
 const PAGE_SIZE = 100;
@@ -101,6 +104,15 @@ export class AzureDevOpsApiError extends Error {
     this.status = status;
     this.body = body;
   }
+}
+
+function isNotEditable(e: unknown): boolean {
+  return (
+    e instanceof AzureDevOpsApiError &&
+    e.status === 400 &&
+    (e.body as {typeKey?: string} | undefined)?.typeKey ===
+      'GitPullRequestNotEditableException'
+  );
 }
 
 class RetryableError extends Error {
@@ -228,6 +240,9 @@ export class AzureDevOpsApi {
           description: input.description,
           isDraft: input.draft,
           labels: input.labels.map(name => ({name})),
+          // Preselect squash in the completion dialog; release-please expects
+          // release PRs to be squash-merged.
+          completionOptions: {mergeStrategy: 'squash'},
         },
       })
     );
@@ -237,11 +252,33 @@ export class AzureDevOpsApi {
     id: number,
     input: {title: string; description: string}
   ): Promise<PullRequest> {
-    return toPullRequest(
-      await this.request<RawPullRequest>('PATCH', `/pullrequests/${id}`, {
-        body: {title: input.title, description: input.description},
-      })
-    );
+    try {
+      return toPullRequest(
+        await this.request<RawPullRequest>('PATCH', `/pullrequests/${id}`, {
+          body: {title: input.title, description: input.description},
+        })
+      );
+    } catch (e) {
+      if (!isNotEditable(e)) throw e;
+      // GitHub lets release-please edit a closed (snoozed) release PR, and a
+      // new PR follows on the next run. ADO refuses edits to abandoned PRs,
+      // so open the replacement now: same branches and labels, minus snooze.
+      const old = await this.request<RawPullRequest>(
+        'GET',
+        `/pullrequests/${id}`
+      );
+      if (old.status !== 'abandoned') throw e;
+      return this.createPullRequest({
+        sourceBranch: stripRef(old.sourceRefName),
+        targetBranch: stripRef(old.targetRefName),
+        title: input.title,
+        description: input.description,
+        labels: (old.labels ?? [])
+          .map(l => l.name)
+          .filter(name => name !== SNOOZE_LABEL),
+        draft: false,
+      });
+    }
   }
 
   async addLabels(id: number, labels: string[]): Promise<void> {

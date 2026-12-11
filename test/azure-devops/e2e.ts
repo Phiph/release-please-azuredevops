@@ -165,7 +165,9 @@ function fakeAzureDevOps(nextId: number) {
   return {f, prs};
 }
 
-describe('Azure DevOps e2e', () => {
+describe('Azure DevOps e2e', function () {
+  // Real git subprocesses: ~3s idle, past mocha's 5s default under load.
+  this.timeout(30000);
   let fixture: GitFixture;
   let root: string;
   const git = async (args: string[], cwd = fixture.workDir) =>
