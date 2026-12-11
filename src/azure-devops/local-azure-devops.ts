@@ -1,0 +1,304 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import {
+  Scm,
+  ScmRelease,
+  ScmTag,
+  ScmCommitIteratorOptions,
+  ScmReleaseIteratorOptions,
+  ScmTagIteratorOptions,
+  ScmCreatePullRequestOptions,
+  ScmUpdatePullRequestOptions,
+  ScmReleaseOptions,
+  ScmChangeSet,
+} from '../scm';
+import {ConfigurationError} from '../errors';
+import {Repository} from '../repository';
+import {Commit} from '../commit';
+import {PullRequest} from '../pull-request';
+import {ReleasePullRequest} from '../release-pull-request';
+import {Update} from '../update';
+import {Release} from '../release';
+import {GitHubFileContents} from '@google-automations/git-file-utils';
+import {Logger, logger as defaultLogger} from '../util/logger';
+import {LocalGitRepository} from '../local-git-repository';
+import {AzureDevOpsApi} from './api';
+import {AzureDevOpsRepoCoordinates} from './repository-url';
+import {parseAzureDevOpsMergeSubject} from './merge-subject';
+
+/**
+ * Scm implementation for Azure DevOps: reads run against a local git clone,
+ * pull request operations go through the Azure DevOps REST API.
+ */
+export class LocalAzureDevOps implements Scm {
+  readonly repository: Repository;
+  readonly maxPullRequestBodySize = 4000;
+  readonly webUrl: string;
+  readonly coordinates: AzureDevOpsRepoCoordinates;
+  private readonly api: AzureDevOpsApi;
+  private readonly git: LocalGitRepository;
+  private readonly logger: Logger;
+
+  constructor(
+    repository: Repository,
+    api: AzureDevOpsApi,
+    git: LocalGitRepository,
+    options?: {logger?: Logger}
+  ) {
+    this.repository = repository;
+    this.api = api;
+    this.git = git;
+    this.webUrl = api.webUrl;
+    this.coordinates = api.coordinates;
+    this.logger = options?.logger ?? defaultLogger;
+  }
+
+  async getFileContents(path: string): Promise<GitHubFileContents> {
+    return this.getFileContentsOnBranch(path, this.repository.defaultBranch);
+  }
+
+  async getFileContentsOnBranch(
+    path: string,
+    branch: string
+  ): Promise<GitHubFileContents> {
+    return this.git.getFileContentsOnBranch(path, branch);
+  }
+
+  async getFileJson<T>(path: string, branch: string): Promise<T> {
+    const content = await this.getFileContentsOnBranch(path, branch);
+    return JSON.parse(content.parsedContent);
+  }
+
+  async findFilesByFilename(
+    filename: string,
+    prefix?: string
+  ): Promise<string[]> {
+    return this.findFilesByFilenameAndRef(
+      filename,
+      this.repository.defaultBranch,
+      prefix
+    );
+  }
+
+  async findFilesByFilenameAndRef(
+    filename: string,
+    ref: string,
+    prefix?: string
+  ): Promise<string[]> {
+    return this.git.findFilesByFilenameAndRef(filename, ref, prefix);
+  }
+
+  async findFilesByGlob(glob: string, prefix?: string): Promise<string[]> {
+    return this.findFilesByGlobAndRef(
+      glob,
+      this.repository.defaultBranch,
+      prefix
+    );
+  }
+
+  async findFilesByGlobAndRef(
+    glob: string,
+    ref: string,
+    prefix?: string
+  ): Promise<string[]> {
+    return this.git.findFilesByGlobAndRef(glob, ref, prefix);
+  }
+
+  async findFilesByExtension(
+    extension: string,
+    prefix?: string
+  ): Promise<string[]> {
+    return this.findFilesByExtensionAndRef(
+      extension,
+      this.repository.defaultBranch,
+      prefix
+    );
+  }
+
+  async findFilesByExtensionAndRef(
+    extension: string,
+    ref: string,
+    prefix?: string
+  ): Promise<string[]> {
+    return this.git.findFilesByExtensionAndRef(extension, ref, prefix);
+  }
+
+  async commitsSince(
+    targetBranch: string,
+    filter: (commit: Commit) => boolean,
+    options?: ScmCommitIteratorOptions
+  ): Promise<Commit[]> {
+    const commits: Commit[] = [];
+    const generator = this.mergeCommitIterator(targetBranch, options);
+    for await (const commit of generator) {
+      if (filter(commit)) {
+        break;
+      }
+      commits.push(commit);
+    }
+    return commits;
+  }
+
+  async *mergeCommitIterator(
+    targetBranch: string,
+    options?: ScmCommitIteratorOptions
+  ): AsyncGenerator<Commit, void, void> {
+    this.logger.debug(
+      `Looking in local clone for commits on branch ${targetBranch}`
+    );
+    const backfillFiles = options?.backfillFiles ?? true;
+
+    for await (const {sha, subject, message, files} of this.git.log(
+      targetBranch,
+      {maxResults: options?.maxResults, includeFiles: backfillFiles}
+    )) {
+      const merged = parseAzureDevOpsMergeSubject(subject);
+      const commit: Commit = {
+        sha,
+        message,
+        files: backfillFiles ? files : undefined,
+      };
+      if (merged) {
+        // Replace the "Merged PR n: " first line with the bare PR title so
+        // the message parses as a conventional commit.
+        const [, ...rest] = message.split('\n');
+        commit.message = [merged.title, ...rest].join('\n');
+        commit.pullRequest = {
+          number: merged.pullRequestNumber,
+          title: merged.title,
+          body: message,
+          sha,
+          mergeCommitOid: sha,
+          headBranchName: '',
+          baseBranchName: targetBranch,
+          labels: [],
+          files: files ?? [],
+        };
+      }
+      yield commit;
+    }
+  }
+
+  async *pullRequestIterator(
+    targetBranch: string,
+    status?: 'OPEN' | 'CLOSED' | 'MERGED',
+    maxResults?: number,
+    includeFiles?: boolean
+  ): AsyncGenerator<PullRequest, void, void> {
+    for await (const pr of this.api.pullRequestIterator(
+      targetBranch,
+      status,
+      maxResults
+    )) {
+      if (includeFiles && pr.mergeCommitOid) {
+        yield {...pr, files: await this.git.changedFiles(pr.mergeCommitOid)};
+      } else {
+        yield pr;
+      }
+    }
+  }
+
+  async *releaseIterator(
+    options?: ScmReleaseIteratorOptions
+  ): AsyncGenerator<ScmRelease, void, void> {
+    let id = 0;
+    for await (const tag of this.git.tags(options)) {
+      yield {
+        id: id++,
+        tagName: tag.name,
+        sha: tag.sha,
+        url: `${this.webUrl}?version=GT${tag.name}`,
+      };
+    }
+  }
+
+  async *tagIterator(
+    options?: ScmTagIteratorOptions
+  ): AsyncGenerator<ScmTag, void, void> {
+    yield* this.git.tags(options);
+  }
+
+  async getPullRequest(number: number): Promise<PullRequest> {
+    return this.api.getPullRequest(number);
+  }
+
+  async commentOnIssue(comment: string, number: number): Promise<string> {
+    return this.api.createComment(number, comment);
+  }
+
+  async removeIssueLabels(labels: string[], number: number): Promise<void> {
+    return this.api.removeLabels(number, labels);
+  }
+
+  async addIssueLabels(labels: string[], number: number): Promise<void> {
+    return this.api.addLabels(number, labels);
+  }
+
+  async generateReleaseNotes(
+    _tagName: string,
+    _targetCommitish: string,
+    _previousTag?: string
+  ): Promise<string> {
+    throw new ConfigurationError(
+      'changelog-type "github" is not supported on Azure DevOps',
+      'core',
+      `${this.repository.owner}/${this.repository.repo}`
+    );
+  }
+
+  // Write side: implemented in a later task.
+
+  async createPullRequest(
+    _pullRequest: PullRequest,
+    _targetBranch: string,
+    _message: string,
+    _updates: Update[],
+    _options?: ScmCreatePullRequestOptions
+  ): Promise<PullRequest> {
+    throw new Error('not implemented');
+  }
+
+  async updatePullRequest(
+    _number: number,
+    _pullRequest: ReleasePullRequest,
+    _targetBranch: string,
+    _options?: ScmUpdatePullRequestOptions
+  ): Promise<PullRequest> {
+    throw new Error('not implemented');
+  }
+
+  async createRelease(
+    _release: Release,
+    _options?: ScmReleaseOptions
+  ): Promise<ScmRelease> {
+    throw new Error('not implemented');
+  }
+
+  async createFileOnNewBranch(
+    _filename: string,
+    _contents: string,
+    _newBranchName: string,
+    _baseBranchName: string
+  ): Promise<string> {
+    throw new Error('not implemented');
+  }
+
+  async buildChangeSet(
+    _updates: Update[],
+    _defaultBranch: string
+  ): Promise<ScmChangeSet> {
+    throw new Error('not implemented');
+  }
+}
